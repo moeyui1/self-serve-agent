@@ -21,7 +21,8 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node --test --test-isolation=none tests/*.test.js"
+    "test": "node --test --test-isolation=none tests/*.test.js",
+    "market:update": "node scripts/update-market-index.mjs"
   },
   "dsh": {
     "bundle": {

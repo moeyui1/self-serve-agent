@@ -1,0 +1,73 @@
+{
+  "format": 1,
+  "title": {
+    "en": "Self-Serve Agent Plugin Index",
+    "zh": "Self-Serve Agent 插件索引"
+  },
+  "description": {
+    "en": "Official plugin market index for Self-Serve Character Agent bundles.",
+    "zh": "Self-Serve 单会话自维护角色助手官方插件索引源。"
+  },
+  "metadata": {
+    "categories": {
+      "agent": {
+        "title": {
+          "en": "Agents & Memory",
+          "zh": "智能体与记忆"
+        }
+      }
+    },
+    "labels": {
+      "self-serve": {
+        "title": {
+          "en": "Self-Serve Memory",
+          "zh": "自维护记忆"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "@local/dsh-self-serve-agent",
+      "title": {
+        "en": "Self-serve character agent",
+        "zh": "自维护单会话角色助手"
+      },
+      "description": {
+        "en": "Adds the Self-Serve Character preset and its companion Self-Serve Worker preset. Each top-level session created under Self-Serve Character becomes an independent, long-lived character with its own Markdown + SQLite layered memory, per-turn associative recall, background memory consolidation, archive-pointer compaction, deep sleep reflection, and named topic worker subsessions. Use /character and /memory commands in chat to inspect or customize each character.",
+        "zh": "提供「Self-Serve Character」主预设与「Self-Serve Worker」工位预设。在主预设下新建的每一个顶层会话都是一个可无限持续对话的独立角色，各自拥有物理隔离的 Markdown + SQLite 分层记忆库、每轮联想预召回、后台静默记忆巩固、归档锚点折叠压缩、深度睡眠反思与命名话题工位调度。在对话中使用 /character 和 /memory 命令可随时查看或定制当前角色。"
+      },
+      "icon": "icon.svg",
+      "author": "moeyui1",
+      "homepage": "https://github.com/moeyui1/self-serve-agent",
+      "repository": {
+        "url": "https://github.com/moeyui1/self-serve-agent"
+      },
+      "metadata": {
+        "category": "agent",
+        "keywords": [
+          "memory",
+          "character",
+          "self-serve",
+          "sqlite",
+          "markdown",
+          "subagent"
+        ],
+        "labels": [
+          "self-serve"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1796270982,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/moeyui1/self-serve-agent",
+            "commit": "423d553faad5b9aedf2700a52e040661f81e0ae1"
+          }
+        }
+      ]
+    }
+  ]
+}
