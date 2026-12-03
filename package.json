@@ -1,0 +1,31 @@
+{
+  "name": "@local/dsh-self-serve-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Single-session self-maintaining character agent with layered Markdown+SQLite memory, associative recall, background consolidation, and named worker subsessions.",
+  "exports": {
+    ".": "./src/index.js",
+    "./preset-main": "./src/presets/main-plugin.js",
+    "./preset-worker": "./src/presets/worker-plugin.js",
+    "./compaction": "./src/cognition/compaction-engine.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "src/**/*.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test --test-isolation=none tests/*.test.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

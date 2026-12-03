@@ -1,0 +1,315 @@
+/**
+ * `self-serve` main Preset plugin (`@local/dsh-self-serve-agent/preset-main`).
+ *
+ * Mounted inside the `self-serve` preset scope (note: in DSH, a user often opens
+ * a blank session on the default preset and then switches it to `self-serve` via
+ * `agentPresets.select()` BEFORE the first turn — in that case `agent/created`
+ * already fired before rebind!).
+ *
+ * Therefore we register Preset-scoped prompt sections, dynamic contexts, and
+ * `agent/pre-step` / `agent/status` / `session/event` listeners directly on the
+ * Preset's own `ctx` (which DSH scope-filters automatically to every Agent
+ * currently bound to this preset, whether created on `self-serve` OR switched
+ * into `self-serve`), and lazily bind per-agent tool restrictions + idle timers
+ * on the first observed event (`agent/created`, prompt assembly, `agent/pre-step`,
+ * or `agent/status`).
+ */
+
+import { importDshPackage } from '../dsh-runtime.js'
+import { renderWorkingMemoryPromptContext } from '../memory/working-memory.js'
+import { computeMainDeniedTools } from '../character/defaults.js'
+import { runAssociativeRecall } from '../cognition/recall.js'
+import { assessConsolidationNeed, consolidateSessionSlice, consolidateWorkerSettlement } from '../cognition/consolidator.js'
+import { extractPlainTextFromContent } from '../cognition/llm-json.js'
+import { createReadOnlyMemoryTools, createWriteMemoryTools } from '../tools/memory-tools.js'
+import { createCharacterConfigureTool } from '../tools/character-tools.js'
+import { createWorkerTools } from '../workers/tools.js'
+import { registerCharacterAndMemoryCommands } from '../commands/commands.js'
+
+const { createUserMessage } = await importDshPackage('@deepseek-ai/dsh-llm')
+
+export const name = 'self-serve-main'
+export const inject = ['selfServe', 'tools', 'systemPrompt', 'agents', 'sessions']
+
+export function apply(ctx) {
+  const selfServe = ctx.selfServe
+  const registry = selfServe.registry
+
+  /** @type {Map<any, { space: any, state: any, dispose: () => void, refreshRestrictions: () => void, clearIdleTimer: () => void, scheduleIdle: () => void }>} */
+  const liveAgents = new Map()
+
+  const applyMainToolRestrictions = (agent, space, state) => {
+    state.restrictionDisposer?.()
+    state.restrictionDisposer = undefined
+
+    const visibleNames = ctx.tools.definitions(agent).map(d => d.name)
+    const denied = computeMainDeniedTools(space.config, visibleNames)
+    if (denied.length === 0) return
+
+    try {
+      state.restrictionDisposer = agent.ctx.tools.restrict({ deny: denied })
+    } catch (err) {
+      ctx.logger?.warn?.(`[self-serve:${agent.id}] tool restriction partial skip: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  /** Lazily attach per-agent state (works for both fresh creation and blank-session preset switch). */
+  const ensureAttached = (agent) => {
+    if (!agent?.id) return null
+    const existing = liveAgents.get(agent)
+    if (existing) {
+      if (existing.space.reloadConfigIfChanged()) {
+        existing.refreshRestrictions()
+      }
+      return existing
+    }
+
+    const space = registry.getOrCreate(agent.id)
+    const state = {
+      restrictionDisposer: undefined,
+      idleTimer: undefined,
+      consolidating: false,
+      disposed: false,
+    }
+
+    // If the session already has a user-set title before first attachment, mirror it into character.yaml
+    try {
+      const titleSnap = ctx.get('sessionTitle')?.get?.(agent.session)
+      if (titleSnap?.source?.kind === 'user' && titleSnap.title && titleSnap.title !== space.config.name) {
+        void space.updateCharacter({ patch: { name: titleSnap.title } })
+          .then(() => registry.refreshCatalogEntry(space))
+          .catch(() => {})
+      }
+    } catch { /* ignore */ }
+
+    const clearIdleTimer = () => {
+      if (state.idleTimer !== undefined) {
+        clearTimeout(state.idleTimer)
+        state.idleTimer = undefined
+      }
+    }
+
+    const scheduleIdle = () => {
+      clearIdleTimer()
+      space.reloadConfigIfChanged()
+      const cfg = space.config.memory
+      if (!cfg.enabled || !cfg.consolidation.enabled || state.disposed) return
+
+      state.idleTimer = setTimeout(async () => {
+        state.idleTimer = undefined
+        if (state.disposed || state.consolidating) return
+        if (agent.status && agent.status !== 'idle') return
+
+        const check = assessConsolidationNeed(space, agent.session)
+        if (!check.eligible) return
+
+        state.consolidating = true
+        const controller = new AbortController()
+        try {
+          const res = await consolidateSessionSlice({
+            space,
+            llm: ctx.get('llm'),
+            agent,
+            fromSeq: check.fromSeq,
+            toSeq: check.candidateCutSeq,
+            forceCut: false,
+            signal: controller.signal,
+          })
+          if (res.consolidated && !state.disposed) {
+            const compaction = ctx.get('compaction')
+            const meter = ctx.get('tokenMeter')
+            if (compaction && meter && agent.status === 'idle') {
+              try {
+                const m = meter.measure(agent.session)
+                const header = agent.session.requestHeader()
+                const target = header?.config
+                if (target?.provider && target?.model) {
+                  const info = await ctx.get('llm')?.resolveModelInfo?.(target.provider, target.model, controller.signal)
+                  const win = info?.context?.contextWindow
+                  if (win && m.totalTokens >= win * space.config.memory.consolidation.softThresholdRatio) {
+                    await compaction.compactNow(agent, controller.signal)
+                  }
+                }
+              } catch { /* skip folding if agent became busy; memories are already safely persisted */ }
+            }
+          }
+        } catch (err) {
+          ctx.logger?.warn?.(`[self-serve:${agent.id}] idle consolidation failed: ${err instanceof Error ? err.message : String(err)}`)
+        } finally {
+          state.consolidating = false
+        }
+      }, cfg.consolidation.idleDelayMs)
+    }
+
+    const dispose = agent.ctx.effect(() => {
+      applyMainToolRestrictions(agent, space, state)
+      return () => {
+        state.disposed = true
+        clearIdleTimer()
+        state.restrictionDisposer?.()
+        liveAgents.delete(agent)
+      }
+    }, 'self-serve.main-agent')
+
+    const entry = {
+      space,
+      state,
+      dispose,
+      refreshRestrictions: () => applyMainToolRestrictions(agent, space, state),
+      clearIdleTimer,
+      scheduleIdle,
+    }
+    liveAgents.set(agent, entry)
+    return entry
+  }
+
+  const onCharacterUpdated = (agent) => {
+    const entry = ensureAttached(agent)
+    if (entry) entry.refreshRestrictions()
+  }
+
+  // 1. Register Preset-scoped model tools
+  const allTools = [
+    ...createReadOnlyMemoryTools(ctx, registry, { isWorker: false }),
+    ...createWriteMemoryTools(ctx, registry),
+    createCharacterConfigureTool(ctx, registry, onCharacterUpdated),
+    ...createWorkerTools(ctx, registry),
+  ]
+  for (const tool of allTools) {
+    ctx.tools.register(tool)
+  }
+
+  // 2. Register Preset-scoped `/character` and `/memory` slash commands
+  const cmdDisposers = registerCharacterAndMemoryCommands(ctx, registry, onCharacterUpdated)
+  ctx.effect(() => () => {
+    for (const d of cmdDisposers) {
+      try { d() } catch { /* ignore */ }
+    }
+  })
+
+  // 3. Preset-scoped dynamic persona section & L1 Working Memory context
+  //    (automatically applies even when a blank session switches into `self-serve` after `agent/created`)
+  ctx.systemPrompt.section({
+    name: 'self-serve:character-persona',
+    order: 50,
+    interpolate: false,
+    text: (assembleCtx) => {
+      const agent = assembleCtx?.agent
+      if (!agent) return ''
+      const entry = ensureAttached(agent)
+      return entry ? entry.space.readMainPersona() : ''
+    },
+  })
+
+  ctx.systemPrompt.context({
+    name: 'self-serve:working-memory',
+    order: 150,
+    interpolate: false,
+    text: (assembleCtx) => {
+      const agent = assembleCtx?.agent
+      if (!agent) return ''
+      const entry = ensureAttached(agent)
+      if (!entry) return ''
+      entry.space.syncIndexIncremental()
+      return renderWorkingMemoryPromptContext(entry.space)
+    },
+  })
+
+  // 4. Preset-scoped lifecycle listeners (DSH scope-filters these to every agent bound to this preset!)
+  ctx.on('agent/created', ({ agent }) => {
+    ensureAttached(agent)
+  })
+
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const { agent, messages, signal, modelSelection } = payload
+    const entry = ensureAttached(agent)
+    if (entry) entry.clearIdleTimer()
+
+    const decision = await next()
+    if (decision.kind !== 'enter' || !entry) return decision
+
+    const hasTriggerInput = messages.some((m) => {
+      const k = m?.source?.kind
+      return k === 'user' || k === 'subagent-notice' || k === 'agent-message'
+    })
+    if (!hasTriggerInput || signal?.aborted) return decision
+
+    try {
+      const recalled = await runAssociativeRecall({
+        space: entry.space,
+        registry,
+        llm: ctx.get('llm'),
+        sessionQuery: ctx.get('sessionQuery'),
+        agent,
+        incomingMessages: messages,
+        modelSelection,
+        signal,
+      })
+      if (recalled.blockText) {
+        const recallMsg = createUserMessage({
+          content: [{ type: 'text', text: recalled.blockText }],
+          source: { kind: 'self-serve-recall', form: 'recall' },
+        })
+        return {
+          ...decision,
+          messages: [...decision.messages, recallMsg],
+        }
+      }
+    } catch (err) {
+      ctx.logger?.warn?.(`[self-serve:${agent.id}] associative recall skipped: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    return decision
+  })
+
+  ctx.on('agent/status', ({ agent, status }) => {
+    const entry = ensureAttached(agent)
+    if (!entry) return
+    if (status === 'idle') entry.scheduleIdle()
+    else entry.clearIdleTimer()
+  })
+
+  ctx.on('session/event', (session, event) => {
+    if (event.type !== 'session/title') return
+    const agent = ctx.agents.get(session.id)
+    if (!agent) return
+    const entry = liveAgents.get(agent)
+    if (!entry) return
+    const title = event.data?.title
+    if (event.data?.source?.kind === 'user' && typeof title === 'string' && title.trim() && title.trim() !== entry.space.config.name) {
+      void entry.space.updateCharacter({ patch: { name: title.trim() } })
+        .then(() => registry.refreshCatalogEntry(entry.space))
+        .catch(() => {})
+    }
+  })
+
+  // Also observe `subagent/end` so resumed/cold-woken workers still distill takeaways upon settlement!
+  ctx.on('subagent/end', (info) => {
+    if (!info?.local || !info.parentSessionId || !info.id) return
+    const parentAgent = ctx.agents.get(info.parentSessionId)
+    if (!parentAgent) return
+    const entry = liveAgents.get(parentAgent)
+    if (!entry) return
+    const workerRec = entry.space.index.getWorkerByChildSessionId(String(info.id))
+    if (!workerRec) return
+    const outputText = extractPlainTextFromContent(info.lastAssistantMessage)
+    if (!outputText) return
+    void consolidateWorkerSettlement({
+      space: entry.space,
+      llm: ctx.get('llm'),
+      parentAgent,
+      workerName: workerRec.worker_name,
+      childSessionId: String(info.id),
+      outputText,
+    }).catch((err) => {
+      ctx.logger?.warn?.(`[self-serve:${parentAgent.id}] resumed worker settlement consolidation failed: ${err instanceof Error ? err.message : String(err)}`)
+    })
+  })
+
+  // Double-owned cleanup on plugin unload
+  ctx.effect(() => () => {
+    for (const entry of [...liveAgents.values()]) {
+      try { entry.dispose() } catch { /* ignore */ }
+    }
+    liveAgents.clear()
+  })
+}
