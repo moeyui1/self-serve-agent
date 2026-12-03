@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "自维护单会话角色助手",
-    "description": "提供「Self-Serve Character」主预设与「Self-Serve Worker」工位预设。在主预设下新建的每一个顶层会话都是一个可无限持续对话的独立角色，各自拥有物理隔离的 Markdown + SQLite 分层记忆库、每轮联想预召回、后台静默记忆巩固、归档锚点折叠压缩、深度睡眠反思与命名话题工位调度。在对话中使用 /character 和 /memory 命令可随时查看或定制当前角色。"
+    "description": "提供「Self-Serve Character」主预设、「Self-Serve Worker」工位预设以及右侧边栏「角色大脑」可视化面板。在主预设下新建的每一个顶层会话都是可无限持续对话的独立角色，各自拥有物理隔离的 Markdown + SQLite 分层记忆库、每轮联想预召回、后台静默记忆巩固、归档锚点折叠压缩、深度睡眠反思、命名话题工位与认知活动日志。可在右侧边栏打开「角色大脑」面板，或在对话中使用 /character 和 /memory 命令管理。"
   }
 }

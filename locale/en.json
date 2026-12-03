@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Self-serve character agent",
-    "description": "Adds the Self-Serve Character preset and its companion Self-Serve Worker preset. Each top-level session created under Self-Serve Character becomes an independent, long-lived character with its own Markdown + SQLite layered memory, per-turn associative recall, background memory consolidation, archive-pointer compaction, deep sleep reflection, and named topic worker subsessions. Use /character and /memory commands in chat to inspect or customize each character."
+    "description": "Adds the Self-Serve Character preset, its companion Self-Serve Worker preset, and the Character Brain right-sidebar panel. Each top-level session created under Self-Serve Character becomes an independent, long-lived character with its own Markdown + SQLite layered memory, per-turn associative recall, background memory consolidation, archive-pointer compaction, deep sleep reflection, named topic workers, and cognitive activity log. Open Character Brain from the right sidebar or use /character and /memory commands."
   }
 }

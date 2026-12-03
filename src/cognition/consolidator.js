@@ -436,6 +436,17 @@ export async function consolidateSessionSlice(params) {
   }
 
   await space.advanceConsolidationCursor(actualCutSeq, createdEpisodes.map(e => e.id))
+  space.logActivity(
+    'consolidate',
+    `Consolidated seq ${fromSeq}..${actualCutSeq}: ${createdEpisodes.length} episode(s), ${knowledgeActions.length} knowledge op(s), ${loopActions.length} loop op(s)`,
+    {
+      fromSeq,
+      cutSeq: actualCutSeq,
+      episodes: createdEpisodes.map(e => ({ id: e.id, title: e.title })),
+      knowledgeActions,
+      loopActions,
+    },
+  )
 
   return {
     consolidated: true,
@@ -670,9 +681,16 @@ export async function consolidateWorkerSettlement(params) {
       related_memory_ids: [...new Set([...(workerRec?.related_memory_ids || []), ...addedIds])],
     })
 
+    const knowledgeCount = actions.filter(a => a.action !== 'NOOP').length
+    space.logActivity(
+      'worker',
+      `Distilled settled worker "${workerName}": ${knowledgeCount} knowledge item(s)${episodeId ? `, episode ${episodeId}` : ''}`,
+      { workerName, childSessionId, summary, knowledgeCount, episodeId },
+    )
+
     return {
       updatedWorker: true,
-      knowledgeCount: actions.filter(a => a.action !== 'NOOP').length,
+      knowledgeCount,
       episodeId,
     }
   } catch {

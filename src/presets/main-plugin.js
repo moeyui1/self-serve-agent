@@ -305,6 +305,18 @@ export function apply(ctx) {
     })
   })
 
+  // Subscribe to host-level character updates (e.g. toggles from the Character Brain UI panel)
+  if (typeof selfServe.onCharacterUpdated === 'function') {
+    ctx.effect(() => selfServe.onCharacterUpdated((characterId) => {
+      for (const [agent, entry] of liveAgents.entries()) {
+        if (agent.id === characterId) {
+          entry.space.reloadConfig()
+          entry.refreshRestrictions()
+        }
+      }
+    }), 'self-serve.character-update-sync')
+  }
+
   // Double-owned cleanup on plugin unload
   ctx.effect(() => () => {
     for (const entry of [...liveAgents.values()]) {

@@ -107,6 +107,9 @@ export function createCharacterConfigureTool(ctx, registry, onCharacterUpdated) 
 
       // Immediately re-apply dynamic tool restrictions on this live agent
       onCharacterUpdated?.(agent, space)
+      space.logActivity('character', `Updated character "${updated.name}": ${changes.join(', ') || 'no changes'}`, {
+        changes,
+      })
 
       return {
         character_id: space.characterId,

@@ -15,6 +15,7 @@ import { importDshPackage } from './dsh-runtime.js'
 import { CharacterRegistry } from './character/registry.js'
 import { runDeepSleep } from './cognition/deep-sleep.js'
 import { localIsoNow } from './memory/types.js'
+import { registerBrainHttpRoute } from './api/brain-routes.js'
 
 const { Service } = await importDshPackage('@deepseek-ai/cordis')
 const { default: z } = await importDshPackage('@deepseek-ai/schemastery')
@@ -53,6 +54,11 @@ export class SelfServeRuntime extends Service {
     })
     this._sleepTimer = undefined
     this._sleepingIds = new Set()
+    this._characterListeners = new Set()
+
+    registerBrainHttpRoute(ctx, this.registry, (characterId) => {
+      this.notifyCharacterUpdated(characterId)
+    })
 
     ctx.effect(() => {
       this._startDeepSleepScheduler()
@@ -61,9 +67,23 @@ export class SelfServeRuntime extends Service {
           clearInterval(this._sleepTimer)
           this._sleepTimer = undefined
         }
+        this._characterListeners.clear()
         this.registry.disposeAll()
       }
     })
+  }
+
+  /** Subscribe to cross-surface character configuration updates (e.g. from Brain UI). */
+  onCharacterUpdated(listener) {
+    this._characterListeners.add(listener)
+    return () => { this._characterListeners.delete(listener) }
+  }
+
+  /** Notify live preset plugins that a character's config changed so tool restrictions refresh immediately. */
+  notifyCharacterUpdated(characterId) {
+    for (const listener of [...this._characterListeners]) {
+      try { listener(characterId) } catch { /* ignore */ }
+    }
   }
 
   _startDeepSleepScheduler() {

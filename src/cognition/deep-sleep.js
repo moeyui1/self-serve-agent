@@ -189,11 +189,18 @@ export async function runDeepSleep(params) {
   await space.recordDeepSleepDone(localIsoNow(now).slice(0, 10))
   rebuildWorkingMemoryViews(space)
 
-  return {
+  const summary = {
     promoted,
     merged,
     archivedStale,
     demotedWorkers,
     reindexed: syncRes.addedOrUpdated + syncRes.removed,
   }
+  space.logActivity(
+    'deep-sleep',
+    `Deep sleep completed: promoted=${promoted}, merged=${merged}, archived=${archivedStale}, demotedWorkers=${demotedWorkers}`,
+    summary,
+  )
+
+  return summary
 }

@@ -271,6 +271,12 @@ export async function runAssociativeRecall(params) {
   if (ownRecalledIds.length > 0) {
     space.recordRecalls(ownRecalledIds)
   }
+  space.logActivity('recall', `Surfaced ${chosen.length} memory card(s) and ${chosenWorkers.length} worker(s)`, {
+    queries: plan.queries,
+    selectedIds: chosen.map(c => c.memory.id),
+    selectedWorkers: chosenWorkers.map(w => w.worker.worker_name),
+    rawLogHits: rawLogSnippets.length,
+  })
 
   // ---- Stage 4: Format reference block ----
   const lines = [

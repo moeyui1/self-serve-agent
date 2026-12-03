@@ -115,6 +115,11 @@ export class SelfServeCompactionEngine extends BasicCompactionEngine {
     lines.push('Use `memory_search`, `memory_read`, or `memory_trace_source` whenever you need exact quotes or deeper background from archived spans.')
 
     const pointerText = lines.join('\n').trim()
+    space.logActivity('compact', `Folded surface seq ${startSeq}..${endSeq} into archive pointer (${episodes.length} episode ref(s))`, {
+      startSeq,
+      endSeq,
+      episodes: episodes.map(e => e.id),
+    })
     return {
       summary: [{ type: 'text', text: pointerText }],
       provider,

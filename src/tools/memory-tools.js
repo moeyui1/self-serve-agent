@@ -186,6 +186,12 @@ export function createWriteMemoryTools(ctx, registry) {
         related_workers: args.related_workers || [],
         source_refs: [{ session_id: ownerId, seq_start: curSeq, seq_end: curSeq }],
       }, { automated: false, rebuildViews: true })
+      space.logActivity('memory', `${res.action === 'created' ? 'Created' : 'Updated'} [${res.record.id}] (${res.record.kind}): ${res.record.title}`, {
+        id: res.record.id,
+        kind: res.record.kind,
+        importance: res.record.importance,
+        action: res.action,
+      })
       return {
         action: res.action,
         id: res.record.id,
@@ -216,6 +222,10 @@ export function createWriteMemoryTools(ctx, registry) {
       const space = registry.getOrCreate(ownerId)
       const res = await space.forgetMemory(args.id, args.reason, { automated: false })
       if (!res) throw new Error(`Memory "${args.id}" not found.`)
+      space.logActivity('memory', `Archived [${res.record.id}]: ${res.record.title}`, {
+        id: res.record.id,
+        reason: args.reason,
+      })
       return {
         id: res.record.id,
         title: res.record.title,

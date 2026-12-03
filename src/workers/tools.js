@@ -100,6 +100,11 @@ export function createWorkerTools(ctx, registry) {
             topic: args.topic || existing.topic,
             status: 'active',
           })
+          space.logActivity('worker', `Resumed topic worker "${workerName}" (${args.topic || existing.topic})`, {
+            workerName,
+            childSessionId: String(targetId),
+            mode: 'resumed',
+          })
           return {
             mode: 'resumed',
             worker_name: workerName,
@@ -158,6 +163,12 @@ export function createWorkerTools(ctx, registry) {
         cwd: effectiveCwd || '',
         status: 'active',
         related_memory_ids: Array.isArray(args.context_memory_ids) ? args.context_memory_ids : [],
+      })
+      space.logActivity('worker', `Created topic worker "${workerName}" (${args.topic})`, {
+        workerName,
+        childSessionId,
+        cwd: effectiveCwd || '',
+        mode: 'created',
       })
 
       return {
@@ -218,6 +229,10 @@ export function createWorkerTools(ctx, registry) {
         ...existing,
         status: 'archived',
         last_summary: args.final_note ? `${args.final_note}` : existing.last_summary,
+      })
+      space.logActivity('worker', `Archived topic worker "${args.name}"`, {
+        workerName: args.name,
+        finalNote: args.final_note || '',
       })
       return updated
     },

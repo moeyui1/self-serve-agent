@@ -18,6 +18,7 @@ import {
 } from '../memory/frontmatter.js'
 import { MarkdownMemoryStore } from '../memory/markdown-store.js'
 import { SqliteMemoryIndex } from '../memory/sqlite-index.js'
+import { ActivityLog } from '../memory/activity-log.js'
 import { rebuildWorkingMemoryViews } from '../memory/working-memory.js'
 import { localIsoNow } from '../memory/types.js'
 import {
@@ -50,6 +51,7 @@ export class CharacterSpace {
 
     this.store = new MarkdownMemoryStore(characterDir, characterId, this.logger)
     this.index = new SqliteMemoryIndex(join(characterDir, '.index', 'memory.sqlite'))
+    this.activity = new ActivityLog(join(characterDir, '.index', 'activity.jsonl'))
 
     this.configPath = join(characterDir, 'character.yaml')
     this.statePath = join(characterDir, '.index', 'state.json')
@@ -399,6 +401,16 @@ export class CharacterSpace {
       rebuildWorkingMemoryViews(this)
       return { ...this.state }
     })
+  }
+
+  /** Record a cognitive activity event in `.index/activity.jsonl`. */
+  logActivity(type, summary, details) {
+    return this.activity.append({ type, summary, details })
+  }
+
+  /** List recent cognitive activity events (newest first). */
+  listActivity(opts) {
+    return this.activity.list(opts)
   }
 
   /** Record deep sleep execution timestamp. */
