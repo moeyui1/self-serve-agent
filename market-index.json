@@ -34,8 +34,8 @@
         "zh": "自维护单会话角色助手"
       },
       "description": {
-        "en": "Adds the Self-Serve Character preset and its companion Self-Serve Worker preset. Each top-level session created under Self-Serve Character becomes an independent, long-lived character with its own Markdown + SQLite layered memory, per-turn associative recall, background memory consolidation, archive-pointer compaction, deep sleep reflection, and named topic worker subsessions. Use /character and /memory commands in chat to inspect or customize each character.",
-        "zh": "提供「Self-Serve Character」主预设与「Self-Serve Worker」工位预设。在主预设下新建的每一个顶层会话都是一个可无限持续对话的独立角色，各自拥有物理隔离的 Markdown + SQLite 分层记忆库、每轮联想预召回、后台静默记忆巩固、归档锚点折叠压缩、深度睡眠反思与命名话题工位调度。在对话中使用 /character 和 /memory 命令可随时查看或定制当前角色。"
+        "en": "Adds the Self-Serve Character preset, its companion Self-Serve Worker preset, and the Character Brain right-sidebar panel. Each top-level session created under Self-Serve Character becomes an independent, long-lived character with its own Markdown + SQLite layered memory, per-turn associative recall, background memory consolidation, archive-pointer compaction, deep sleep reflection, named topic workers, and cognitive activity log. Open Character Brain from the right sidebar or use /character and /memory commands.",
+        "zh": "提供「Self-Serve Character」主预设、「Self-Serve Worker」工位预设以及右侧边栏「角色大脑」可视化面板。在主预设下新建的每一个顶层会话都是可无限持续对话的独立角色，各自拥有物理隔离的 Markdown + SQLite 分层记忆库、每轮联想预召回、后台静默记忆巩固、归档锚点折叠压缩、深度睡眠反思、命名话题工位与认知活动日志。可在右侧边栏打开「角色大脑」面板，或在对话中使用 /character 和 /memory 命令管理。"
       },
       "icon": "icon.svg",
       "author": "moeyui1",
@@ -58,6 +58,15 @@
         ]
       },
       "versions": [
+        {
+          "version": "0.2.0",
+          "publishTimestamp": 1796286366,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/moeyui1/self-serve-agent",
+            "commit": "0c8e350f0a4c50e8005ee40cb434d9fa98328dfd"
+          }
+        },
         {
           "version": "0.1.0",
           "publishTimestamp": 1796270982,

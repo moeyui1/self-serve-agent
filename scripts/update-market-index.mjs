@@ -25,7 +25,12 @@ const commit = (process.argv[2] || execSync('git rev-parse HEAD', { encoding: 'u
 if (!/^[0-9a-f]{40}$/.test(commit)) {
   throw new Error(`Expected 40-char lowercase commit SHA, got: ${commit}`)
 }
-const publishTimestamp = Number(execSync(`git show -s --format=%ct ${commit}`, { encoding: 'utf8' }).trim())
+const publishTimestamp = process.argv[3]
+  ? Number(process.argv[3])
+  : Number(execSync(`git show -s --format=%ct ${commit}`, { encoding: 'utf8' }).trim())
+if (!Number.isInteger(publishTimestamp) || publishTimestamp <= 0) {
+  throw new Error(`Expected positive integer Unix timestamp, got: ${publishTimestamp}`)
+}
 
 let existingVersions = []
 if (existsSync(INDEX_PATH)) {
