@@ -17,7 +17,14 @@ const { toolPairingBalancedBefore } = await importDshPackage('@deepseek-ai/dsh-c
 const { BasicCompactionEngine } = await importDshPackage('@deepseek-ai/dsh-compaction-basic')
 
 export class SelfServeCompactionEngine extends BasicCompactionEngine {
-  static inject = ['llm', 'tokenMeter', 'sessions', 'selfServe']
+  static inject = [
+    ...new Set([
+      ...(Array.isArray(BasicCompactionEngine.inject)
+        ? BasicCompactionEngine.inject
+        : ['llm', 'tokenMeter', 'sessions', 'sessionProjections']),
+      'selfServe',
+    ]),
+  ]
 
   constructor(ctx, config = {}) {
     // Use softer default threshold (0.55) and 20% tail retention matching our design;

@@ -200,7 +200,7 @@ function clampFloat(val, min, max, fallback) {
  * @returns {string[]}
  */
 export function computeMainDeniedTools(config, availableNames) {
-  const avail = new Set(availableNames)
+  const avail = availableNames ? new Set(availableNames) : null
   const denied = new Set()
   const main = config.capabilities.main
   const workers = config.capabilities.workers
@@ -208,7 +208,7 @@ export function computeMainDeniedTools(config, availableNames) {
 
   const maybeDeny = (names) => {
     for (const n of names) {
-      if (avail.has(n)) denied.add(n)
+      if (avail === null || avail.has(n)) denied.add(n)
     }
   }
 
@@ -233,18 +233,18 @@ export function computeMainDeniedTools(config, availableNames) {
  * Compute the set of tool names to DENY on a `self-serve-worker` child agent
  * according to its parent CharacterConfig.
  * @param {ReturnType<typeof createDefaultCharacterConfig>} config
- * @param {Iterable<string>} availableNames
+ * @param {Iterable<string> | null} [availableNames] - Optional allowlist filter for DSH 0.2.x; omit on DSH 0.3+ where `restrict({ deny })` accepts any name.
  * @returns {string[]}
  */
 export function computeWorkerDeniedTools(config, availableNames) {
-  const avail = new Set(availableNames)
+  const avail = availableNames ? new Set(availableNames) : null
   const denied = new Set()
   const t = config.capabilities.workers.tools
   const memEnabled = Boolean(config.memory.enabled)
 
   const maybeDeny = (names) => {
     for (const n of names) {
-      if (avail.has(n)) denied.add(n)
+      if (avail === null || avail.has(n)) denied.add(n)
     }
   }
 
@@ -252,7 +252,7 @@ export function computeWorkerDeniedTools(config, availableNames) {
   if (!t.fsSearch) maybeDeny(['glob', 'grep'])
   if (!t.shell) maybeDeny(['bash', 'pwsh'])
   if (!t.web) maybeDeny(['web_search', 'web_fetch'])
-  if (!t.office) maybeDeny(['office_render', 'office_convert', 'office_recalculate'])
+  if (!t.office) maybeDeny(['document_render', 'document_convert', 'document_recalculate', 'office_render', 'office_convert', 'office_recalculate'])
   if (!t.skills) maybeDeny(['skill'])
   if (!t.jobs) maybeDeny(['job_output', 'job_list', 'job_kill'])
   if (!t.todo) maybeDeny(['todo_write'])

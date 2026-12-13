@@ -46,6 +46,7 @@ if (existsSync(INDEX_PATH)) {
 const newVersionEntry = {
   version: pkg.version,
   publishTimestamp,
+  ...(pkg.engines?.dsh ? { engines: { dsh: pkg.engines.dsh } } : {}),
   source: {
     type: 'git',
     url: REPO_URL,

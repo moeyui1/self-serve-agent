@@ -42,8 +42,12 @@ export function apply(ctx) {
     state.restrictionDisposer?.()
     state.restrictionDisposer = undefined
 
-    const visibleNames = ctx.tools.definitions(agent).map(d => d.name)
-    const denied = computeMainDeniedTools(space.config, visibleNames)
+    // On DSH 0.3+ (`tools.getAll` present), `restrict({ deny })` accepts any tool name
+    // (including dynamically provided or PTC-bound tools). On DSH 0.2.x, filter by `definitions(agent)`.
+    const availableNames = typeof ctx.tools.getAll === 'function'
+      ? null
+      : (typeof ctx.tools.definitions === 'function' ? ctx.tools.definitions(agent).map(d => d.name) : [])
+    const denied = computeMainDeniedTools(space.config, availableNames)
     if (denied.length === 0) return
 
     try {

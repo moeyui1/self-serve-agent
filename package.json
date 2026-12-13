@@ -1,8 +1,11 @@
 {
   "name": "@local/dsh-self-serve-agent",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
+  },
   "description": "Single-session self-maintaining character agent with layered Markdown+SQLite memory, associative recall, background consolidation, named worker subsessions, and a right-sidebar Character Brain panel.",
   "exports": {
     ".": "./src/index.js",

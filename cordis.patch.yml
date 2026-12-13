@@ -110,10 +110,8 @@
               allowParallelInProgress: true
           - id: present
             name: '@deepseek-ai/dsh-tool-present'
-          - id: tool-office
-            name: '@deepseek-ai/dsh-tool-office'
-          - id: tool-working-directory
-            name: '@deepseek-ai/dsh-tool-working-directory'
+          - id: tool-document
+            name: '@deepseek-ai/dsh-tool-document'
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
             config:

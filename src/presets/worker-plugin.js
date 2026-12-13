@@ -43,8 +43,10 @@ export function apply(ctx) {
     const dispose = agent.ctx.effect(() => {
       let disposeRestriction
       try {
-        const visible = ctx.tools.definitions(agent).map(d => d.name)
-        const denied = computeWorkerDeniedTools(parentSpace.config, visible)
+        const availableNames = typeof ctx.tools.getAll === 'function'
+          ? null
+          : (typeof ctx.tools.definitions === 'function' ? ctx.tools.definitions(agent).map(d => d.name) : [])
+        const denied = computeWorkerDeniedTools(parentSpace.config, availableNames)
         if (denied.length > 0) {
           disposeRestriction = agent.ctx.tools.restrict({ deny: denied })
         }

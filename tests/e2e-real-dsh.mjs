@@ -39,12 +39,13 @@ const MAIN_PLUGIN_SPEC = pathToFileURL(resolve('src/presets/main-plugin.js')).hr
 const WORKER_PLUGIN_SPEC = pathToFileURL(resolve('src/presets/worker-plugin.js')).href
 
 const { Context } = await importDshPackage('@deepseek-ai/cordis')
-const SessionMod = await importDshPackage('@deepseek-ai/dsh-session')
+const SessionStoreMod = await importDshPackage('@deepseek-ai/dsh-session-store')
+const SessionDataMod = await importDshPackage('@deepseek-ai/dsh-session-data-persisted')
 const ProjectionMod = await importDshPackage('@deepseek-ai/dsh-session-projection')
 const LlmMod = await importDshPackage('@deepseek-ai/dsh-llm')
 const SystemPromptMod = await importDshPackage('@deepseek-ai/dsh-system-prompt')
 const ToolsMod = await importDshPackage('@deepseek-ai/dsh-tools')
-const NativeExecMod = await importDshPackage('@deepseek-ai/dsh-tool-executor-native')
+const NativeRegistryMod = await importDshPackage('@deepseek-ai/dsh-tool-registry-native')
 const AgentMod = await importDshPackage('@deepseek-ai/dsh-agent')
 const AgentLoopMod = await importDshPackage('@deepseek-ai/dsh-agent-loop')
 const TokenMeterMod = await importDshPackage('@deepseek-ai/dsh-token-meter')
@@ -52,6 +53,7 @@ const CommandsMod = await importDshPackage('@deepseek-ai/dsh-commands')
 const TitleMod = await importDshPackage('@deepseek-ai/dsh-session-title')
 const FsLocalMod = await importDshPackage('@deepseek-ai/dsh-fs-local')
 const WorkingDirMod = await importDshPackage('@deepseek-ai/dsh-working-directory')
+const WorkingDirCtxMod = await importDshPackage('@deepseek-ai/dsh-working-directory-context')
 const SubagentMod = await importDshPackage('@deepseek-ai/dsh-subagent')
 const SpawnMod = await importDshPackage('@deepseek-ai/dsh-subagent-spawn-in-process')
 const PersistenceMod = await importDshPackage('@deepseek-ai/dsh-session-persistence-jsonl')
@@ -115,15 +117,17 @@ async function runE2E() {
   const ctx = new Context()
 
   try {
-    // Boot real DSH core services
+    // Boot real DSH 0.3.x core services
     ctx.plugin(asPlugin(LoaderMod))
     ctx.plugin(asPlugin(GroupMod))
-    ctx.plugin(asPlugin(SessionMod))
+    ctx.plugin(asPlugin(SessionStoreMod))
+    ctx.plugin(asPlugin(PersistenceMod), { root: join(memoryRootDir, '.sessions') })
+    ctx.plugin(asPlugin(SessionDataMod))
     ctx.plugin(asPlugin(ProjectionMod))
     ctx.plugin(asPlugin(LlmMod))
     ctx.plugin(asPlugin(SystemPromptMod), { includeHarnessIdentity: true, includeRuntimeContext: true })
     ctx.plugin(asPlugin(ToolsMod))
-    ctx.plugin(asPlugin(NativeExecMod))
+    ctx.plugin(asPlugin(NativeRegistryMod))
     ctx.plugin(asPlugin(AgentMod))
     ctx.plugin(asPlugin(AgentLoopMod))
     ctx.plugin(asPlugin(TokenMeterMod))
@@ -131,7 +135,7 @@ async function runE2E() {
     ctx.plugin(asPlugin(TitleMod), { fallbackMaxWords: 8, fallbackMaxBytes: 96, maxTitleBytes: 120 })
     ctx.plugin(asPlugin(FsLocalMod))
     ctx.plugin(asPlugin(WorkingDirMod))
-    ctx.plugin(asPlugin(PersistenceMod), { root: join(memoryRootDir, '.sessions') })
+    ctx.plugin(asPlugin(WorkingDirCtxMod))
     ctx.plugin(asPlugin(SessionQueryMod), { path: ':memory:', openAt: 'never' })
     ctx.plugin(asPlugin(SubagentMod))
     ctx.plugin(asPlugin(SpawnMod))
@@ -148,7 +152,10 @@ async function runE2E() {
     let workerCalls = 0
 
     const { adapter, recordedRequests } = createScriptedAdapter(async (options, callNo) => {
-      const sysText = options.system || options.messages?.find(m => m.role === 'system')?.content?.[0]?.text || ''
+      const sysMsg = options.messages?.find(m => m.role === 'system')
+      const sysText = options.system
+        || (sysMsg?.content || []).map(b => b?.text || '').join('\n\n')
+        || ''
       console.log(`[MOCK #${callNo}] sys="${sysText.slice(0, 60).replace(/\n/g, ' ')}" msgs=${options.messages?.length} lastRole=${options.messages?.at(-1)?.role}`)
       const lastUser = [...(options.messages || [])].reverse().find(m => m.role === 'user')
       const lastUserText = (lastUser?.content || []).map(b => b.text || '').join('\n')
