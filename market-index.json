@@ -59,6 +59,18 @@
       },
       "versions": [
         {
+          "version": "0.2.1",
+          "publishTimestamp": 1797144775,
+          "engines": {
+            "dsh": "^0.3.0-rc.1"
+          },
+          "source": {
+            "type": "git",
+            "url": "https://github.com/moeyui1/self-serve-agent",
+            "commit": "5ff08dc0ea7e9967cb17c89c0e228aefe7d06175"
+          }
+        },
+        {
           "version": "0.2.0",
           "publishTimestamp": 1796286366,
           "source": {
