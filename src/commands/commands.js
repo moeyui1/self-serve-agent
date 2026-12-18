@@ -226,7 +226,7 @@ export function registerCharacterAndMemoryCommands(ctx, registry, onCharacterUpd
 
         case 'sleep': {
           try {
-            const res = await runDeepSleep({ space, llm: ctx.get('llm'), agent, signal })
+            const res = await runDeepSleep({ space, llm: ctx.get('llm'), agent, ctx, signal })
             return {
               kind: 'success',
               text: `Deep sleep completed for "${space.config.name}": promoted=${res.promoted}, merged=${res.merged}, archivedStale=${res.archivedStale}, demotedWorkers=${res.demotedWorkers}, reindexed=${res.reindexed}.`,

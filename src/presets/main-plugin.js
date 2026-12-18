@@ -74,6 +74,8 @@ export function apply(ctx) {
       idleTimer: undefined,
       consolidating: false,
       disposed: false,
+      /** Rolling last 3 turns of recalled memory IDs to suppress repetitive injection. */
+      recentRecalls: [],
     }
 
     // If the session already has a user-set title before first attachment, mirror it into character.yaml
@@ -114,9 +116,11 @@ export function apply(ctx) {
             space,
             llm: ctx.get('llm'),
             agent,
+            ctx,
             fromSeq: check.fromSeq,
             toSeq: check.candidateCutSeq,
             forceCut: false,
+            maxChunks: 3,
             signal: controller.signal,
           })
           if (res.consolidated && !state.disposed) {
@@ -138,7 +142,13 @@ export function apply(ctx) {
             }
           }
         } catch (err) {
-          ctx.logger?.warn?.(`[self-serve:${agent.id}] idle consolidation failed: ${err instanceof Error ? err.message : String(err)}`)
+          const msg = err instanceof Error ? err.message : String(err)
+          ctx.logger?.warn?.(`[self-serve:${agent.id}] idle consolidation failed: ${msg}`)
+          space.logActivity('error', `Idle consolidation failed: ${msg.slice(0, 200)}`, {
+            stage: 'idle-consolidation',
+            fromSeq: check.fromSeq,
+            candidateCutSeq: check.candidateCutSeq,
+          })
         } finally {
           state.consolidating = false
         }
@@ -227,7 +237,12 @@ export function apply(ctx) {
   ctx.on('agent/pre-step', async (payload, next) => {
     const { agent, messages, signal, modelSelection } = payload
     const entry = ensureAttached(agent)
-    if (entry) entry.clearIdleTimer()
+    if (entry) {
+      entry.clearIdleTimer()
+      if (modelSelection?.provider && modelSelection?.model) {
+        entry.space.recordModelRoute(modelSelection)
+      }
+    }
 
     const decision = await next()
     if (decision.kind !== 'enter' || !entry) return decision
@@ -239,16 +254,23 @@ export function apply(ctx) {
     if (!hasTriggerInput || signal?.aborted) return decision
 
     try {
+      const recentlyRecalledIds = new Set(entry.state.recentRecalls.flat())
       const recalled = await runAssociativeRecall({
         space: entry.space,
         registry,
         llm: ctx.get('llm'),
+        ctx,
         sessionQuery: ctx.get('sessionQuery'),
         agent,
         incomingMessages: messages,
         modelSelection,
+        recentlyRecalledIds,
         signal,
       })
+      // Advance 3-turn cooldown window on every human/trigger turn
+      entry.state.recentRecalls.push(recalled.selectedIds || [])
+      if (entry.state.recentRecalls.length > 3) entry.state.recentRecalls.shift()
+
       if (recalled.blockText) {
         const recallMsg = createUserMessage({
           content: [{ type: 'text', text: recalled.blockText }],
@@ -260,7 +282,9 @@ export function apply(ctx) {
         }
       }
     } catch (err) {
-      ctx.logger?.warn?.(`[self-serve:${agent.id}] associative recall skipped: ${err instanceof Error ? err.message : String(err)}`)
+      const msg = err instanceof Error ? err.message : String(err)
+      ctx.logger?.warn?.(`[self-serve:${agent.id}] associative recall skipped: ${msg}`)
+      entry.space.logActivity('error', `Associative recall skipped: ${msg.slice(0, 200)}`, { stage: 'recall' })
     }
     return decision
   })

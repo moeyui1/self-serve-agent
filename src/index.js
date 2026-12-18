@@ -32,11 +32,7 @@ const DEFAULT_MEMORY_ROOT = IS_INSTALLED_IN_NODE_MODULES
 const DEEP_SLEEP_CHECK_INTERVAL_MS = 15 * 60_000
 
 export class SelfServeRuntime extends Service {
-  static inject = {
-    llm: { required: false },
-    agents: { required: false },
-    sessions: { required: false },
-  }
+  static inject = []
   static Config = z.object({
     memoryRootDir: z.string().default(DEFAULT_MEMORY_ROOT),
     defaultCharacter: z.any().default({}),
@@ -53,6 +49,7 @@ export class SelfServeRuntime extends Service {
       logger: ctx.logger,
     })
     this._sleepTimer = undefined
+    this._startupSleepTimer = undefined
     this._sleepingIds = new Set()
     this._characterListeners = new Set()
 
@@ -63,6 +60,10 @@ export class SelfServeRuntime extends Service {
     ctx.effect(() => {
       this._startDeepSleepScheduler()
       return () => {
+        if (this._startupSleepTimer !== undefined) {
+          clearTimeout(this._startupSleepTimer)
+          this._startupSleepTimer = undefined
+        }
         if (this._sleepTimer !== undefined) {
           clearInterval(this._sleepTimer)
           this._sleepTimer = undefined
@@ -87,6 +88,13 @@ export class SelfServeRuntime extends Service {
   }
 
   _startDeepSleepScheduler() {
+    // Run one catch-up check 60s after startup so desktop machines that slept past `hourLocal` still run daily Deep Sleep
+    this._startupSleepTimer = setTimeout(() => {
+      this._startupSleepTimer = undefined
+      void this.runDueDeepSleeps()
+    }, 60_000)
+    if (typeof this._startupSleepTimer.unref === 'function') this._startupSleepTimer.unref()
+
     this._sleepTimer = setInterval(() => {
       void this.runDueDeepSleeps()
     }, DEEP_SLEEP_CHECK_INTERVAL_MS)
@@ -94,11 +102,10 @@ export class SelfServeRuntime extends Service {
   }
 
   /**
-   * Check all known characters and run Deep Sleep for any whose local hour has arrived
-   * and that have not yet run today.
+   * Check all known characters and run Deep Sleep for any whose scheduled local hour
+   * has been reached or passed today (`currentHour >= ds.hourLocal`) and that have not yet run today.
    */
-  async runDueDeepSleeps() {
-    const now = new Date()
+  async runDueDeepSleeps(now = new Date()) {
     const currentHour = now.getHours()
     const todayStr = localIsoNow(now).slice(0, 10)
     const characters = this.registry.listCharacters()
@@ -109,8 +116,11 @@ export class SelfServeRuntime extends Service {
       if (!space) continue
       const ds = space.config.memory.deepSleep
       if (!space.config.memory.enabled || !ds.enabled) continue
-      if (currentHour !== ds.hourLocal) continue
+      if (currentHour < ds.hourLocal) continue
       if (space.state.last_deep_sleep_date === todayStr) continue
+      // Skip completely empty characters so fresh unused sessions don't churn
+      const stats = space.index.getStats()
+      if (stats.total === 0 && stats.workerCount === 0) continue
 
       this._sleepingIds.add(entry.id)
       try {
@@ -120,9 +130,12 @@ export class SelfServeRuntime extends Service {
           space,
           llm: this.ctx.get('llm'),
           agent: liveAgent,
+          ctx: this.ctx,
         })
       } catch (err) {
-        this.ctx.logger?.warn?.(`[self-serve:${entry.id}] scheduled deep sleep failed: ${err instanceof Error ? err.message : String(err)}`)
+        const msg = err instanceof Error ? err.message : String(err)
+        this.ctx.logger?.warn?.(`[self-serve:${entry.id}] scheduled deep sleep failed: ${msg}`)
+        space.logActivity('error', `Scheduled deep sleep failed: ${msg.slice(0, 200)}`, { stage: 'deep-sleep' })
       } finally {
         this._sleepingIds.delete(entry.id)
       }

@@ -64,7 +64,7 @@ Rules:
  * }>}
  */
 export async function runDeepSleep(params) {
-  const { space, llm, agent, signal } = params
+  const { space, llm, agent, ctx, signal } = params
   space.initialize()
   const cfg = space.config.memory
   if (!cfg.enabled) {
@@ -79,8 +79,8 @@ export async function runDeepSleep(params) {
   let promoted = 0
   let merged = 0
 
-  // 1 & 2. LLM reflection & deduplication (when a route is available)
-  const route = resolveCognitiveRoute(space, agent)
+  // 1 & 2. LLM reflection & deduplication (when a route is available, including persisted last_model_route & default model)
+  const route = resolveCognitiveRoute(space, agent, undefined, ctx)
   const recentEpisodes = space.index.listMemories({
     kinds: ['episode'],
     statuses: ['active'],
@@ -106,7 +106,7 @@ export async function runDeepSleep(params) {
           `Recent episodes (last ${ds.reflectionLookbackDays} days):\n${epText}`,
           `Current active knowledge:\n${knText}`,
         ].join('\n\n'),
-        maxTokens: 3072,
+        maxTokens: 8192,
         sessionId: agent?.session?.id,
         signal,
       })
@@ -148,8 +148,10 @@ export async function runDeepSleep(params) {
         }, { automated: true, rebuildViews: false })
         merged += validAbsorb.length
       }
-    } catch {
-      // Reflection failure must not prevent deterministic hygiene below
+    } catch (err) {
+      space.logActivity('error', `Deep sleep LLM reflection failed (deterministic hygiene still ran): ${err instanceof Error ? err.message : String(err)}`, {
+        stage: 'deep-sleep-reflection',
+      })
     }
   }
 

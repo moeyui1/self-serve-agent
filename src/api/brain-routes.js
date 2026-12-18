@@ -253,6 +253,7 @@ export async function handleBrainApiAction(ctx, registry, body, signal, onCharac
         space,
         llm: ctx.get('llm'),
         agent: liveAgent,
+        ctx,
         signal,
       })
       return {
@@ -288,6 +289,7 @@ export async function handleBrainApiAction(ctx, registry, body, signal, onCharac
         space,
         llm: ctx.get('llm'),
         agent: liveAgent,
+        ctx,
         forceCut: true,
         signal,
       })

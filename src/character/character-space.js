@@ -35,6 +35,7 @@ const DEFAULT_STATE = Object.freeze({
   last_deep_sleep_at: null,
   consolidation_count: 0,
   archived_episode_ids: [],
+  last_model_route: null,
 })
 
 export class CharacterSpace {
@@ -411,6 +412,22 @@ export class CharacterSpace {
   /** List recent cognitive activity events (newest first). */
   listActivity(opts) {
     return this.activity.list(opts)
+  }
+
+  /** Persist the most recent conversation model route so offline Deep Sleep always has a model. */
+  recordModelRoute(route) {
+    if (!route || typeof route.provider !== 'string' || !route.provider.trim()
+      || typeof route.model !== 'string' || !route.model.trim()) return
+    const next = {
+      provider: route.provider.trim(),
+      model: route.model.trim(),
+    }
+    const prev = this.state.last_model_route
+    if (prev && prev.provider === next.provider && prev.model === next.model) return
+    this.state.last_model_route = next
+    try {
+      this.saveStateSync()
+    } catch { /* ignore transient state write error */ }
   }
 
   /** Record deep sleep execution timestamp. */

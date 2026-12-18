@@ -9,7 +9,7 @@
  */
 
 import { importDshPackage } from '../dsh-runtime.js'
-import { extractPlainTextFromContent } from '../cognition/llm-json.js'
+import { extractEventContent, extractPlainTextFromContent } from '../cognition/llm-json.js'
 import { MEMORY_IMPORTANCES, MEMORY_KINDS } from '../memory/types.js'
 
 const { defineTool } = await importDshPackage('@deepseek-ai/dsh-tools')
@@ -299,13 +299,13 @@ export function createWriteMemoryTools(ctx, registry) {
 
 function summarizeRawEvent(ev) {
   if (ev.type === 'user/message' || ev.type === 'assistant/message' || ev.type === 'tool/result') {
-    const text = extractPlainTextFromContent(ev.data?.content)
+    const text = extractPlainTextFromContent(extractEventContent(ev))
     if (!text) return null
     return {
       seq: Number(ev.seq),
       time: ev.time || null,
       type: ev.type,
-      source: ev.data?.source?.kind || null,
+      source: ev.data?.source?.kind || ev.data?.message?.source?.kind || null,
       text: text.slice(0, 1500),
     }
   }

@@ -180,16 +180,11 @@ export class MarkdownMemoryStore {
           updated_at: now,
         }
 
-    const relPath = opts.existingPath || defaultMemoryRelativePath(
-      mergedRaw.kind || 'fact',
-      mergedRaw.id,
-      mergedRaw.title || mergedRaw.id,
-      mergedRaw.created_at,
-    )
     const record = normalizeMemoryRecord(mergedRaw, {
       characterId: this.characterId,
-      filePath: relPath,
+      filePath: opts.existingPath,
     })
+    const relPath = record.filePath
 
     const frontmatter = {
       id: record.id,

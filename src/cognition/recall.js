@@ -2,6 +2,7 @@
  * Two-stage Associative Recall Engine (runs in `agent/pre-step` on human turns
  * and worker completion notices).
  *
+ * Stage 0: Fast trivial-acknowledgement guard & deduplication set (L1 working-memory IDs + recent-turn cooldown)
  * Stage 1: LLM Query Expansion (intent -> multi-language search queries, entities, kinds)
  * Stage 2: Fast local multi-path retrieval (SQLite FTS5 + 1-hop graph + worker table + optional raw session fallback)
  * Stage 3: LLM Relevance Rerank & Denoising (pick 0..N genuinely helpful memories)
@@ -24,14 +25,14 @@ Output ONLY a valid JSON object with this exact shape:
 }
 
 Guidelines:
-- Set need_recall=false ONLY for trivial acknowledgements ("ok", "thanks", "继续", "好") with zero topical reference.
+- Set need_recall=false for trivial acknowledgements ("ok", "thanks", "继续", "好", "要的", "明白") or purely self-contained messages with no topical reference to past memories.
 - Provide 1-4 concise search queries (include both Chinese and English equivalents when applicable).
 - Leave kinds empty [] to search all categories unless the query clearly targets specific ones.
 - Set include_historical=true only if the user asks how something changed over time or what it used to be.
 - Set check_raw_session_logs=true only if the user asks for an exact verbatim quote, specific command, or exact prior wording.`
 
 const RERANK_SYSTEM = `You are the relevance filter for a persistent personal assistant character's associative memory.
-Given the user's latest message and candidate memories retrieved from storage, select ONLY the items that are genuinely useful for answering this message. Drop coincidental lexical matches or redundant noise.
+Given the user's latest message and candidate memories retrieved from storage, select ONLY the items that are genuinely useful for answering this message. Drop coincidental lexical matches, unrelated cross-character items, or redundant noise.
 
 Output ONLY a valid JSON object:
 {
@@ -43,6 +44,39 @@ Output ONLY a valid JSON object:
   ]
 }`
 
+const TRIVIAL_ACK_RE = /^(?:ok|okay|k|yes|yep|yeah|no|nope|thx|thanks|thank you|got it|sure|sounds good|go ahead|continue|proceed|nice|cool|great|好|好的|好呀|好滴|行|行吧|可以|要的|要|嗯|嗯嗯|是的|对|对的|没问题|继续|收到|明白|明白了|知道了|谢谢|感谢|厉害|不错|赞|牛|可以的|开始吧|做吧|改吧|推吧)[\s!！。.,，~～?？]*$/i
+
+/**
+ * Detect ultra-short conversational acknowledgements that should never trigger memory recall.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isTrivialAcknowledgement(text) {
+  const trimmed = String(text || '').trim()
+  if (trimmed.length < 2) return true
+  if (trimmed.length <= 16 && TRIVIAL_ACK_RE.test(trimmed)) return true
+  return false
+}
+
+const L1_STANDING_KINDS = new Set(['rule', 'profile', 'loop'])
+
+/**
+ * Extract standing memory IDs (`rule`, `profile`, `loop`) already rendered verbatim in L1
+ * `working-memory.md` so they are never redundantly re-injected inside `<recalled-memories>`.
+ * (Episodes, projects, preferences, and facts still use the 3-turn rolling cooldown.)
+ * @param {import('../character/character-space.js').CharacterSpace} space
+ * @returns {Set<string>}
+ */
+export function extractWorkingMemoryIds(space) {
+  const ids = new Set()
+  const wm = space?.store?.readTextFile?.('working-memory.md')
+  if (!wm) return ids
+  for (const m of wm.matchAll(/^- \[([a-z]+_\d{8}_[a-z0-9]+|[a-z0-9_-]{3,40})\]/gm)) {
+    ids.add(m[1])
+  }
+  return ids
+}
+
 /**
  * Run associative recall for an incoming user turn.
  *
@@ -50,16 +84,29 @@ Output ONLY a valid JSON object:
  *   space: import('../character/character-space.js').CharacterSpace,
  *   registry: import('../character/registry.js').CharacterRegistry,
  *   llm: any,
+ *   ctx?: any,
  *   sessionQuery?: any,
  *   agent: any,
  *   incomingMessages: readonly any[],
  *   modelSelection?: any,
+ *   recentlyRecalledIds?: ReadonlySet<string>,
  *   signal?: AbortSignal,
  * }} params
- * @returns {Promise<{ blockText: string | null, selectedIds: string[], selectedWorkers: string[] }>}
+ * @returns {Promise<{ blockText: string | null, selectedIds: string[], selectedWorkers: string[], degraded?: boolean }>}
  */
 export async function runAssociativeRecall(params) {
-  const { space, registry, llm, sessionQuery, agent, incomingMessages, modelSelection, signal } = params
+  const {
+    space,
+    registry,
+    llm,
+    ctx,
+    sessionQuery,
+    agent,
+    incomingMessages,
+    modelSelection,
+    recentlyRecalledIds,
+    signal,
+  } = params
   const memCfg = space.config.memory
   if (!memCfg.enabled || !memCfg.recall.enabled) {
     return { blockText: null, selectedIds: [], selectedWorkers: [] }
@@ -70,7 +117,7 @@ export async function runAssociativeRecall(params) {
     .filter(Boolean)
     .join('\n')
     .trim()
-  if (!incomingText || incomingText.length < 2) {
+  if (isTrivialAcknowledgement(incomingText)) {
     return { blockText: null, selectedIds: [], selectedWorkers: [] }
   }
 
@@ -83,10 +130,11 @@ export async function runAssociativeRecall(params) {
     return { blockText: null, selectedIds: [], selectedWorkers: [] }
   }
 
-  const route = resolveCognitiveRoute(space, agent, modelSelection)
+  const route = resolveCognitiveRoute(space, agent, modelSelection, ctx)
   const recentSnippet = extractRecentTurnContext(agent?.session, 2)
 
   // ---- Stage 1: Query expansion ----
+  let expansionFailed = false
   let plan = {
     need_recall: true,
     queries: [incomingText.slice(0, 200)],
@@ -108,7 +156,7 @@ export async function runAssociativeRecall(params) {
         route,
         system: QUERY_EXPANSION_SYSTEM,
         user: userPrompt,
-        maxTokens: 512,
+        maxTokens: 4096,
         sessionId: agent?.session?.id,
         signal,
       })
@@ -126,17 +174,25 @@ export async function runAssociativeRecall(params) {
           check_raw_session_logs: Boolean(expanded.data.check_raw_session_logs),
         }
       }
-    } catch {
-      // Fallback gracefully to direct raw-query retrieval
+    } catch (err) {
+      if (signal?.aborted) throw err
+      expansionFailed = true
+      space.logActivity('error', `Recall query expansion fell back to local FTS5: ${err instanceof Error ? err.message : String(err)}`, {
+        stage: 'recall-expansion',
+      })
     }
   }
 
   signal?.throwIfAborted()
 
-  // ---- Stage 2: Multi-path local SQLite retrieval ----
+  // ---- Stage 2: Multi-path local SQLite retrieval with L1 + recent-turn deduplication ----
   const statuses = plan.include_historical ? ['active', 'superseded'] : ['active']
-  const candidateMap = new Map()
+  const l1Ids = extractWorkingMemoryIds(space)
+  const cooldownIds = (!plan.include_historical && !plan.check_raw_session_logs && recentlyRecalledIds)
+    ? recentlyRecalledIds
+    : new Set()
 
+  const candidateMap = new Map()
   const searchSpace = (targetSpace, isExternal) => {
     for (const q of plan.queries) {
       const hits = targetSpace.searchMemories({
@@ -148,6 +204,11 @@ export async function runAssociativeRecall(params) {
         expandGraph: true,
       })
       for (const hit of hits) {
+        // Deduplicate own standing instructions already shown in L1 Working Memory Board,
+        // and any card already injected within the recent-turn cooldown window.
+        if (!isExternal && L1_STANDING_KINDS.has(hit.memory.kind) && l1Ids.has(hit.memory.id)) continue
+        if (cooldownIds.has(hit.memory.id)) continue
+
         const key = `${targetSpace.characterId}:${hit.memory.id}`
         const prev = candidateMap.get(key)
         const adjustedScore = isExternal ? hit.score * 0.85 : hit.score
@@ -200,8 +261,10 @@ export async function runAssociativeRecall(params) {
 
   // ---- Stage 3: LLM relevance rerank & denoising ----
   const maxItems = memCfg.recall.maxInjectedItems
-  let chosen = candidates.slice(0, maxItems).map(c => ({ ...c, why: '' }))
-  let chosenWorkers = matchedWorkers.slice(0, 2).map(w => ({ worker: w, why: '' }))
+  let rerankSucceeded = false
+  let rerankFailed = false
+  let chosen = []
+  let chosenWorkers = []
 
   if (memCfg.recall.useLlmRerank && route && llm && (candidates.length > 0 || matchedWorkers.length > 0)) {
     try {
@@ -228,11 +291,12 @@ export async function runAssociativeRecall(params) {
         route,
         system: RERANK_SYSTEM,
         user: rerankPrompt,
-        maxTokens: 768,
+        maxTokens: 4096,
         sessionId: agent?.session?.id,
         signal,
       })
       if (reranked?.data && typeof reranked.data === 'object') {
+        rerankSucceeded = true
         const selList = Array.isArray(reranked.data.selected) ? reranked.data.selected : []
         const byId = new Map(candidates.map(c => [`${c.characterId}:${c.memory.id}`, c]))
         const byBareId = new Map(candidates.map(c => [c.memory.id, c]))
@@ -257,13 +321,26 @@ export async function runAssociativeRecall(params) {
           if (chosenWorkers.length >= 2) break
         }
       }
-    } catch {
-      // Keep top SQLite candidates on rerank failure
+    } catch (err) {
+      if (signal?.aborted) throw err
+      rerankFailed = true
+      space.logActivity('error', `Recall LLM rerank failed; using bounded local fallback: ${err instanceof Error ? err.message : String(err)}`, {
+        stage: 'recall-rerank',
+      })
     }
   }
 
+  // Conservative fallback when LLM rerank is disabled or failed:
+  // never bleed unverified external-character memories and cap at 3 top local hits.
+  if (!rerankSucceeded) {
+    const localOnly = candidates.filter(c => !c.isExternal)
+    const fallbackCap = Math.min(maxItems, 3)
+    chosen = localOnly.slice(0, fallbackCap).map(c => ({ ...c, why: '' }))
+    chosenWorkers = matchedWorkers.slice(0, 1).map(w => ({ worker: w, why: '' }))
+  }
+
   if (chosen.length === 0 && chosenWorkers.length === 0 && rawLogSnippets.length === 0) {
-    return { blockText: null, selectedIds: [], selectedWorkers: [] }
+    return { blockText: null, selectedIds: [], selectedWorkers: [], degraded: expansionFailed || rerankFailed }
   }
 
   // Record recall hits for own memories
@@ -271,11 +348,12 @@ export async function runAssociativeRecall(params) {
   if (ownRecalledIds.length > 0) {
     space.recordRecalls(ownRecalledIds)
   }
-  space.logActivity('recall', `Surfaced ${chosen.length} memory card(s) and ${chosenWorkers.length} worker(s)`, {
+  space.logActivity('recall', `Surfaced ${chosen.length} memory card(s) and ${chosenWorkers.length} worker(s)${(expansionFailed || rerankFailed) ? ' (fallback)' : ''}`, {
     queries: plan.queries,
     selectedIds: chosen.map(c => c.memory.id),
     selectedWorkers: chosenWorkers.map(w => w.worker.worker_name),
     rawLogHits: rawLogSnippets.length,
+    degraded: expansionFailed || rerankFailed,
   })
 
   // ---- Stage 4: Format reference block ----
@@ -310,6 +388,7 @@ export async function runAssociativeRecall(params) {
     blockText: lines.join('\n'),
     selectedIds: chosen.map(c => c.memory.id),
     selectedWorkers: chosenWorkers.map(w => w.worker.worker_name),
+    degraded: expansionFailed || rerankFailed,
   }
 }
 

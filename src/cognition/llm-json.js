@@ -2,32 +2,42 @@
  * Helper for auxiliary cognitive LLM calls (`ctx.llm.stream`) that expect
  * structured JSON outputs (query expansion, reranking, consolidation, deep sleep).
  *
- * Resolves the effective route cleanly:
- *   character.models.cognitive -> agent.model.current() -> session.requestHeader().config -> agent.options
- * Includes one automatic JSON-repair retry on malformed model output.
+ * Route resolution priority:
+ *   1. character.models.cognitive (explicit override)
+ *   2. explicitSelection (current step's modelSelection)
+ *   3. live agent route (agent.model.current() -> session.requestHeader().config -> agent.options)
+ *   4. persisted state.last_model_route (survives restarts & offline Deep Sleep)
+ *   5. DSH profile default model (`ctx.agentDefaultModel.currentSelection()`)
+ *
+ * Automatically selects the lowest supported reasoning effort (when not explicitly
+ * configured) and generous output token headroom so thinking models do not starve JSON output.
  */
 
+/** Cache of lowest supported reasoningEffort per `provider/model`. */
+const lowestEffortCache = new Map()
+
 /**
- * Resolve the LLM `{ provider, model, reasoningEffort? }` route for a cognitive call.
+ * Resolve the LLM `{ provider, model, reasoningEffort?, explicitEffort? }` route for a cognitive call.
  * @param {any} space - CharacterSpace
  * @param {any} [agent] - Optional live DSH Agent
  * @param {any} [explicitSelection] - Optional step modelSelection
- * @returns {{ provider: string, model: string, reasoningEffort?: string } | null}
+ * @param {any} [ctx] - Optional Cordis Context for `agentDefaultModel` fallback
+ * @returns {{ provider: string, model: string, reasoningEffort?: string, explicitEffort?: boolean } | null}
  */
-export function resolveCognitiveRoute(space, agent, explicitSelection) {
+export function resolveCognitiveRoute(space, agent, explicitSelection, ctx) {
   const cog = space?.config?.models?.cognitive
   if (cog && typeof cog.provider === 'string' && cog.provider.trim() && typeof cog.model === 'string' && cog.model.trim()) {
+    const effort = typeof cog.reasoningEffort === 'string' && cog.reasoningEffort.trim() ? cog.reasoningEffort.trim() : undefined
     return {
       provider: cog.provider.trim(),
       model: cog.model.trim(),
-      ...(cog.reasoningEffort ? { reasoningEffort: cog.reasoningEffort.trim() } : {}),
+      ...(effort ? { reasoningEffort: effort, explicitEffort: true } : {}),
     }
   }
   if (explicitSelection && explicitSelection.provider && explicitSelection.model) {
     return {
       provider: explicitSelection.provider,
       model: explicitSelection.model,
-      ...(explicitSelection.reasoningEffort ? { reasoningEffort: explicitSelection.reasoningEffort } : {}),
     }
   }
   const current = agent?.model?.current?.()
@@ -35,7 +45,6 @@ export function resolveCognitiveRoute(space, agent, explicitSelection) {
     return {
       provider: current.provider,
       model: current.model,
-      ...(current.reasoningEffort ? { reasoningEffort: current.reasoningEffort } : {}),
     }
   }
   const headerCfg = agent?.session?.requestHeader?.()?.config
@@ -45,12 +54,48 @@ export function resolveCognitiveRoute(space, agent, explicitSelection) {
   if (agent?.options?.provider && agent?.options?.model) {
     return { provider: agent.options.provider, model: agent.options.model }
   }
+  const persisted = space?.state?.last_model_route
+  if (persisted && persisted.provider && persisted.model) {
+    return { provider: persisted.provider, model: persisted.model }
+  }
+  try {
+    const defSel = ctx?.get?.('agentDefaultModel')?.currentSelection?.()
+    if (defSel && defSel.provider && defSel.model) {
+      return { provider: defSel.provider, model: defSel.model }
+    }
+  } catch { /* ignore */ }
   return null
 }
 
 /**
+ * Look up the lowest selectable reasoning effort for a route (cached), so
+ * lightweight auxiliary JSON calls don't waste thousands of thinking tokens.
+ * @param {any} llm
+ * @param {{ provider: string, model: string, reasoningEffort?: string, explicitEffort?: boolean }} route
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<string | undefined>}
+ */
+async function resolveLowestReasoningEffort(llm, route, signal) {
+  if (route.explicitEffort && route.reasoningEffort) return route.reasoningEffort
+  const key = `${route.provider}/${route.model}`
+  if (lowestEffortCache.has(key)) return lowestEffortCache.get(key)
+  if (typeof llm?.resolveModelInfo !== 'function') return undefined
+  try {
+    const info = await llm.resolveModelInfo(route.provider, route.model, signal)
+    const efforts = info?.reasoning?.efforts
+    const lowest = Array.isArray(efforts) && efforts.length > 0 && typeof efforts[0]?.id === 'string'
+      ? efforts[0].id
+      : undefined
+    lowestEffortCache.set(key, lowest)
+    return lowest
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * Collect plain text from a `ctx.llm.stream()` async iterable.
- * Supports DSH's canonical `StreamChunk` vocabulary (`text-delta`, `finish`).
+ * Supports DSH's canonical `StreamChunk` vocabulary (`text-delta`, `block-end`, `finish`).
  * @param {AsyncIterable<any>} stream
  * @returns {Promise<{ text: string, usage?: any, finish?: any }>}
  */
@@ -79,7 +124,11 @@ async function collectStreamText(stream) {
     const msg = finish.failure?.message || `LLM cognitive call finished with ${finish.kind}`
     throw new Error(msg)
   }
-  return { text: text || blockEndText, usage, finish }
+  const combined = text || blockEndText
+  if (finish?.kind === 'max-tokens' && !combined.trim()) {
+    throw new Error('LLM cognitive call hit max-tokens before producing text output (reasoning token exhaustion)')
+  }
+  return { text: combined, usage, finish }
 }
 
 /**
@@ -139,7 +188,7 @@ export function extractJsonFromText(raw) {
  *
  * @param {any} llm - DSH `ctx.llm` service (must provide `.stream(options)`)
  * @param {{
- *   route: { provider: string, model: string, reasoningEffort?: string },
+ *   route: { provider: string, model: string, reasoningEffort?: string, explicitEffort?: boolean },
  *   system: string,
  *   user: string,
  *   maxTokens?: number,
@@ -152,7 +201,8 @@ export async function callCognitiveJson(llm, params) {
   if (!llm || typeof llm.stream !== 'function') {
     throw new Error('ctx.llm.stream is unavailable')
   }
-  const { route, system, user, maxTokens = 4096, sessionId, signal } = params
+  const { route, system, user, maxTokens = 8192, sessionId, signal } = params
+  const reasoningEffort = await resolveLowestReasoningEffort(llm, route, signal)
   const baseMessages = [
     { role: 'user', content: [{ type: 'text', text: user }] },
   ]
@@ -165,6 +215,7 @@ export async function callCognitiveJson(llm, params) {
       system,
       messages,
       maxTokens,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       ...(sessionId ? { sessionId } : {}),
       ...(signal ? { signal } : {}),
     }
@@ -176,7 +227,6 @@ export async function callCognitiveJson(llm, params) {
     return { data: extractJsonFromText(first.text), rawText: first.text, usage: first.usage }
   } catch (parseErr) {
     signal?.throwIfAborted()
-    // Single repair retry
     const repairMessages = [
       ...baseMessages,
       { role: 'assistant', content: [{ type: 'text', text: first.text || '(empty)' }] },
@@ -191,6 +241,21 @@ export async function callCognitiveJson(llm, params) {
     const second = await runOnce(repairMessages)
     return { data: extractJsonFromText(second.text), rawText: second.text, usage: second.usage }
   }
+}
+
+/**
+ * Extract the content blocks array from ANY DSH SessionEvent.
+ * Crucial: in DSH logs, `assistant/message` stores `{ turn, step, message: { content } }`,
+ * whereas `user/message` and `tool/result` store `{ content }`.
+ * @param {any} ev
+ * @returns {any}
+ */
+export function extractEventContent(ev) {
+  if (!ev || typeof ev !== 'object') return undefined
+  if (ev.type === 'assistant/message') {
+    return ev.data?.message?.content ?? ev.data?.content
+  }
+  return ev.data?.content ?? ev.data?.message?.content
 }
 
 /**

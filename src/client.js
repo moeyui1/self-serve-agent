@@ -90,6 +90,7 @@ window.__ModuleLoader__.load({
       'act.deep-sleep': 'Deep Sleep',
       'act.memory': 'Memory',
       'act.character': 'Character',
+      'act.error': 'Error',
       'notice.pinned': 'Memory pinned for protection.',
       'notice.unpinned': 'Memory unpinned.',
       'notice.archived': 'Memory archived.',
@@ -184,6 +185,7 @@ window.__ModuleLoader__.load({
       'act.deep-sleep': '深度睡眠',
       'act.memory': '记忆操作',
       'act.character': '角色变更',
+      'act.error': '异常告警',
       'notice.pinned': '已置顶保护该记忆卡片。',
       'notice.unpinned': '已取消置顶保护。',
       'notice.archived': '已归档该记忆卡片。',
@@ -206,6 +208,7 @@ window.__ModuleLoader__.load({
       'deep-sleep': 'var(--dsw-alias-state-done-primary)',
       memory: 'var(--dsw-alias-link)',
       character: 'var(--dsw-alias-label-secondary)',
+      error: 'var(--dsw-alias-state-error-primary)',
     }
 
     const TABS_ORDER = ['overview', 'memories', 'workers', 'activity']
@@ -1395,7 +1398,7 @@ window.__ModuleLoader__.load({
           // ---- TAB 4: ACTIVITY LOG ----
           activeTab === 'activity' && h(React.Fragment, null,
             h('div', { className: 'ssa-chips' },
-              ['all', 'recall', 'consolidate', 'compact', 'worker', 'deep-sleep', 'memory', 'character'].map(tp =>
+              ['all', 'recall', 'consolidate', 'compact', 'worker', 'deep-sleep', 'memory', 'character', 'error'].map(tp =>
                 h('button', {
                   key: tp,
                   type: 'button',

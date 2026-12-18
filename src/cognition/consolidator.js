@@ -8,9 +8,27 @@
  * Also supports fast single-event consolidation when a named topic worker finishes.
  */
 
-import { callCognitiveJson, extractPlainTextFromContent, resolveCognitiveRoute } from './llm-json.js'
+import {
+  callCognitiveJson,
+  extractEventContent,
+  extractPlainTextFromContent,
+  resolveCognitiveRoute,
+} from './llm-json.js'
 import { estimateTokens } from '../memory/tokenizer.js'
 import { generateMemoryId, MEMORY_IMPORTANCES, MEMORY_KINDS } from '../memory/types.js'
+
+const IGNORED_USER_SOURCE_KINDS = new Set([
+  'compact-checkpoint',
+  'self-serve-recall',
+  'runtime-context',
+  'time-context',
+  'ptc-mode',
+  'repeat-tool-reminder',
+  'working-directory',
+  'tool-registry',
+])
+
+const DEFAULT_CHUNK_MAX_TOKENS = 14_000
 
 const CONSOLIDATE_EXTRACT_SYSTEM = `You are the Memory Consolidation Engine for a persistent personal assistant character.
 Your job is to inspect a chronological slice of conversation events (each prefixed with [seq=N]) and distill durable long-term memory without losing important details, decisions, preferences, or open commitments.
@@ -118,17 +136,26 @@ Output ONLY valid JSON:
 }`
 
 /**
- * Render a range of session surface/log events into a compact chronological transcript with `[seq=N]` anchors.
+ * Render a range of session log events into a compact chronological transcript with `[seq=N]` anchors.
+ * Stops cleanly at `maxTokens` (after including at least one event) so huge backlogs can be
+ * processed in bounded chunks without ever overflowing the consolidator LLM call.
+ *
  * @param {any} session
  * @param {number} fromSeqInclusive
  * @param {number} toSeqInclusive
- * @returns {{ transcript: string, estimatedTokens: number, userTurnCount: number, seqs: number[] }}
+ * @param {{ maxTokens?: number }} [opts]
+ * @returns {{ transcript: string, estimatedTokens: number, userTurnCount: number, seqs: number[], chunkEndSeq: number, truncated: boolean }}
  */
-export function buildSliceTranscript(session, fromSeqInclusive, toSeqInclusive) {
+export function buildSliceTranscript(session, fromSeqInclusive, toSeqInclusive, opts = {}) {
+  const maxTokens = typeof opts.maxTokens === 'number' && opts.maxTokens > 0 ? opts.maxTokens : Infinity
   const lines = []
   const seqs = []
   let userTurnCount = 0
+  let runningTokens = 0
+  let chunkEndSeq = fromSeqInclusive - 1
+  let truncated = false
   const maxSeq = Math.min(toSeqInclusive, session.seq - 1)
+
   for (let s = Math.max(0, fromSeqInclusive); s <= maxSeq; s += 1) {
     let ev
     try {
@@ -137,39 +164,60 @@ export function buildSliceTranscript(session, fromSeqInclusive, toSeqInclusive) 
       continue
     }
     if (!ev) continue
+    let line = null
+    let isHumanUser = false
+
     if (ev.type === 'user/message') {
       const kind = ev.data?.source?.kind
-      if (kind === 'compact-checkpoint' || kind === 'self-serve-recall') continue
-      const txt = extractPlainTextFromContent(ev.data?.content)
+      if (kind && IGNORED_USER_SOURCE_KINDS.has(kind)) continue
+      const txt = extractPlainTextFromContent(extractEventContent(ev))
       if (!txt) continue
-      if (kind === 'user') userTurnCount += 1
-      seqs.push(s)
-      const label = kind === 'user' ? 'USER' : `USER(${kind || 'context'})`
-      lines.push(`[seq=${s}] ${label}: ${txt.slice(0, 2400)}`)
+      isHumanUser = kind === 'user'
+      const label = isHumanUser ? 'USER' : `USER(${kind || 'context'})`
+      line = `[seq=${s}] ${label}: ${txt.slice(0, 2400)}`
     } else if (ev.type === 'assistant/message') {
-      const txt = extractPlainTextFromContent(ev.data?.content)
+      const txt = extractPlainTextFromContent(extractEventContent(ev))
       if (!txt) continue
-      seqs.push(s)
-      lines.push(`[seq=${s}] ASSISTANT: ${txt.slice(0, 2400)}`)
+      line = `[seq=${s}] ASSISTANT: ${txt.slice(0, 2400)}`
     } else if (ev.type === 'tool/result') {
-      const txt = extractPlainTextFromContent(ev.data?.content)
+      const txt = extractPlainTextFromContent(extractEventContent(ev))
       if (!txt) continue
-      seqs.push(s)
-      lines.push(`[seq=${s}] TOOL_RESULT: ${txt.slice(0, 500)}`)
+      line = `[seq=${s}] TOOL_RESULT: ${txt.slice(0, 500)}`
     }
+
+    if (!line) {
+      chunkEndSeq = s
+      continue
+    }
+    const lineTokens = estimateTokens(line)
+    if (lines.length > 0 && runningTokens + lineTokens > maxTokens) {
+      truncated = true
+      break
+    }
+    lines.push(line)
+    seqs.push(s)
+    if (isHumanUser) userTurnCount += 1
+    runningTokens += lineTokens
+    chunkEndSeq = s
   }
+
+  if (!truncated) chunkEndSeq = maxSeq
   const transcript = lines.join('\n')
   return {
     transcript,
-    estimatedTokens: estimateTokens(transcript),
+    estimatedTokens: runningTokens,
     userTurnCount,
     seqs,
+    chunkEndSeq,
+    truncated,
   }
 }
 
 /**
  * Determine the highest safe cut seq on the session surface that preserves `hotTailTurns`
  * recent human turns and does not split any tool-call/tool-result pairing.
+ * Safely handles non-monotonic `surface.nodes` produced after earlier compaction replacements.
+ *
  * @param {any} session
  * @param {number} hotTailTurns
  * @param {{ forceUpToSeq?: number, isBalancedBefore?: (session: any, seq: any) => boolean }} [opts]
@@ -179,6 +227,15 @@ export function selectSafeCandidateCutSeq(session, hotTailTurns, opts = {}) {
   const nodes = session?.surface?.nodes
   if (!Array.isArray(nodes) || nodes.length === 0) return null
   const checkBalanced = opts.isBalancedBefore || defaultToolPairingBalancedBefore
+
+  const isCheckpointNode = (seq) => {
+    try {
+      const ev = session.eventAt(seq)
+      return ev?.type === 'user/message' && ev.data?.source?.kind === 'compact-checkpoint'
+    } catch {
+      return false
+    }
+  }
 
   // Exclude leading system/message at index 0
   let firstIdx = 0
@@ -190,12 +247,16 @@ export function selectSafeCandidateCutSeq(session, hotTailTurns, opts = {}) {
 
   if (typeof opts.forceUpToSeq === 'number') {
     let idx = nodes.length - 1
-    while (idx >= firstIdx && Number(nodes[idx]) > opts.forceUpToSeq) idx -= 1
+    while (idx >= firstIdx && (isCheckpointNode(nodes[idx]) || Number(nodes[idx]) > opts.forceUpToSeq)) {
+      idx -= 1
+    }
     if (idx < firstIdx) return null
     while (idx >= firstIdx) {
-      const nextIdx = idx + 1
-      if (nextIdx >= nodes.length || safeBalancedBefore(session, nodes[nextIdx], checkBalanced)) {
-        return Number(nodes[idx])
+      if (!isCheckpointNode(nodes[idx])) {
+        const nextIdx = idx + 1
+        if (nextIdx >= nodes.length || safeBalancedBefore(session, nodes[nextIdx], checkBalanced)) {
+          return Number(nodes[idx])
+        }
       }
       idx -= 1
     }
@@ -221,7 +282,12 @@ export function selectSafeCandidateCutSeq(session, hotTailTurns, opts = {}) {
     keepFromIdx -= 1
   }
   if (keepFromIdx <= firstIdx) return null
-  return Number(nodes[keepFromIdx - 1])
+
+  // Return highest non-checkpoint seq before `keepFromIdx`
+  let cutIdx = keepFromIdx - 1
+  while (cutIdx >= firstIdx && isCheckpointNode(nodes[cutIdx])) cutIdx -= 1
+  if (cutIdx < firstIdx) return null
+  return Number(nodes[cutIdx])
 }
 
 function safeBalancedBefore(session, seq, checkBalanced) {
@@ -245,9 +311,12 @@ function defaultToolPairingBalancedBefore(session, targetSeq) {
     let ev
     try { ev = session.eventAt(seq) } catch { continue }
     if (!ev) continue
-    if (ev.type === 'assistant/message' && Array.isArray(ev.data?.content)) {
-      for (const b of ev.data.content) {
-        if (b?.type === 'tool-call' && b.id) openCalls.add(b.id)
+    if (ev.type === 'assistant/message') {
+      const blocks = extractEventContent(ev)
+      if (Array.isArray(blocks)) {
+        for (const b of blocks) {
+          if (b?.type === 'tool-call' && b.id) openCalls.add(b.id)
+        }
       }
     } else if (ev.type === 'tool/result') {
       const callId = ev.data?.source?.callId || ev.data?.callId
@@ -307,7 +376,17 @@ export function assessConsolidationNeed(space, session) {
  * }>}
  */
 export async function consolidateSessionSlice(params) {
-  const { space, llm, agent, forceCut = false, isBalancedBefore, signal } = params
+  const {
+    space,
+    llm,
+    agent,
+    ctx,
+    forceCut = false,
+    isBalancedBefore,
+    maxChunkTokens = DEFAULT_CHUNK_MAX_TOKENS,
+    maxChunks = forceCut ? 6 : 3,
+    signal,
+  } = params
   space.initialize()
   const memCfg = space.config.memory
   if (!memCfg.enabled) {
@@ -315,145 +394,174 @@ export async function consolidateSessionSlice(params) {
   }
 
   const session = agent.session
-  const fromSeq = typeof params.fromSeq === 'number'
+  let cursorSeq = typeof params.fromSeq === 'number'
     ? params.fromSeq
     : Math.max(0, Number(space.state.last_consolidated_seq ?? -1) + 1)
-  const maxCandidateSeq = typeof params.toSeq === 'number'
+  const targetEndSeq = typeof params.toSeq === 'number'
     ? params.toSeq
     : selectSafeCandidateCutSeq(session, forceCut ? 1 : memCfg.consolidation.hotTailTurns, { isBalancedBefore })
 
-  if (maxCandidateSeq === null || maxCandidateSeq < fromSeq) {
+  if (targetEndSeq === null || targetEndSeq < cursorSeq) {
     return { consolidated: false, cutSeq: null, createdEpisodes: [], knowledgeActions: [], loopActions: [], reason: 'no eligible unconsolidated range' }
   }
 
-  const slice = buildSliceTranscript(session, fromSeq, maxCandidateSeq)
-  if (slice.seqs.length === 0 || !slice.transcript.trim()) {
-    await space.advanceConsolidationCursor(maxCandidateSeq, [])
-    return { consolidated: true, cutSeq: maxCandidateSeq, createdEpisodes: [], knowledgeActions: [], loopActions: [], reason: 'empty slice cursor advanced' }
-  }
+  const route = resolveCognitiveRoute(space, agent, undefined, ctx)
+  const allCreatedEpisodes = []
+  const allKnowledgeActions = []
+  const allLoopActions = []
+  let lastCutSeq = null
+  let chunksProcessed = 0
 
-  const route = resolveCognitiveRoute(space, agent)
-  if (!route || !llm) {
-    return { consolidated: false, cutSeq: null, createdEpisodes: [], knowledgeActions: [], loopActions: [], reason: 'no LLM route available for consolidation' }
-  }
+  while (cursorSeq <= targetEndSeq && chunksProcessed < maxChunks) {
+    signal?.throwIfAborted()
+    const slice = buildSliceTranscript(session, cursorSeq, targetEndSeq, { maxTokens: maxChunkTokens })
+    const chunkMaxSeq = slice.chunkEndSeq
 
-  const openLoops = space.index.listMemories({ kinds: ['loop'], statuses: ['active'], limit: 20 })
-  const openLoopsText = openLoops.length > 0
-    ? openLoops.map(l => `- [${l.id}] ${l.title}: ${l.summary}`).join('\n')
-    : '(none)'
-
-  // ---- Pass 1 & 2: Topic segmentation + multi-dimensional extraction ----
-  const extractPrompt = [
-    `Character: ${space.config.name} (id=${space.characterId})`,
-    `Enabled categories: ${memCfg.categories.join(', ')}`,
-    `Slice seq bounds: from_seq=${fromSeq}, max_candidate_seq=${maxCandidateSeq}, force_cut=${forceCut}`,
-    `Currently open loops:\n${openLoopsText}`,
-    `Conversation slice:\n${slice.transcript}`,
-  ].join('\n\n')
-
-  const extractedRes = await callCognitiveJson(llm, {
-    route,
-    system: CONSOLIDATE_EXTRACT_SYSTEM,
-    user: extractPrompt,
-    maxTokens: 4096,
-    sessionId: session.id,
-    signal,
-  })
-  const extracted = extractedRes.data || {}
-  const proposedCut = Number(extracted.actual_cut_seq)
-  let actualCutSeq = forceCut
-    ? maxCandidateSeq
-    : (Number.isFinite(proposedCut) && proposedCut >= fromSeq && proposedCut <= maxCandidateSeq ? Math.trunc(proposedCut) : maxCandidateSeq)
-  // Ensure cut seq lands on a balanced boundary if possible
-  const snapped = selectSafeCandidateCutSeq(session, 0, { forceUpToSeq: actualCutSeq, isBalancedBefore })
-  if (snapped !== null && snapped >= fromSeq) actualCutSeq = snapped
-
-  const allowedKinds = new Set(memCfg.categories)
-  const rawEpisodes = Array.isArray(extracted.episodes) ? extracted.episodes : []
-  const rawKnowledge = (Array.isArray(extracted.knowledge_candidates) ? extracted.knowledge_candidates : [])
-    .filter(k => k && typeof k.title === 'string' && typeof k.body === 'string' && allowedKinds.has(k.kind) && MEMORY_KINDS.includes(k.kind))
-  const rawLoops = Array.isArray(extracted.loop_ops) && allowedKinds.has('loop') ? extracted.loop_ops : []
-
-  // ---- Pass 3: Conflict resolution for knowledge candidates ----
-  const knowledgeActions = await reconcileAndCommitKnowledge({
-    space,
-    llm,
-    route,
-    sessionId: session.id,
-    candidates: rawKnowledge,
-    defaultSeqRange: { seq_start: fromSeq, seq_end: actualCutSeq },
-    signal,
-  })
-
-  // ---- Pass 4: Commit episodes, loops, advance cursor, rebuild L1 ----
-  const createdEpisodes = []
-  if (allowedKinds.has('episode')) {
-    for (const ep of rawEpisodes) {
-      if (!ep || typeof ep.title !== 'string' || !ep.title.trim()) continue
-      const id = generateMemoryId('episode')
-      const res = await space.upsertMemory({
-        id,
-        kind: 'episode',
-        title: ep.title.trim(),
-        summary: typeof ep.summary === 'string' ? ep.summary.trim() : undefined,
-        body: typeof ep.body === 'string' && ep.body.trim() ? ep.body.trim() : (ep.summary || ep.title),
-        importance: MEMORY_IMPORTANCES.includes(ep.importance) ? ep.importance : 'medium',
-        confidence: 0.9,
-        tags: Array.isArray(ep.tags) ? ep.tags : [],
-        entities: Array.isArray(ep.entities) ? ep.entities : [],
-        related_workers: Array.isArray(ep.related_workers) ? ep.related_workers : [],
-        source_refs: [{
-          session_id: session.id,
-          seq_start: Number.isFinite(Number(ep.seq_start)) ? Number(ep.seq_start) : fromSeq,
-          seq_end: Number.isFinite(Number(ep.seq_end)) ? Number(ep.seq_end) : actualCutSeq,
-        }],
-      }, { automated: true, rebuildViews: false })
-      createdEpisodes.push({ id: res.record.id, title: res.record.title, summary: res.record.summary })
+    if (slice.seqs.length === 0 || !slice.transcript.trim()) {
+      await space.advanceConsolidationCursor(chunkMaxSeq, [])
+      lastCutSeq = chunkMaxSeq
+      cursorSeq = chunkMaxSeq + 1
+      chunksProcessed += 1
+      if (!slice.truncated) break
+      continue
     }
-  }
 
-  const loopActions = []
-  for (const op of rawLoops) {
-    if (!op || typeof op.action !== 'string') continue
-    if (op.action === 'close' && typeof op.existing_id === 'string' && op.existing_id.trim()) {
-      const closed = await space.forgetMemory(op.existing_id.trim(), op.body || 'resolved during conversation', { automated: true })
-      if (closed) loopActions.push({ action: 'closed', id: closed.record.id, title: closed.record.title })
-    } else if (op.action === 'open' && typeof op.title === 'string' && op.title.trim()) {
-      const created = await space.upsertMemory({
-        kind: 'loop',
-        title: op.title.trim(),
-        body: typeof op.body === 'string' ? op.body.trim() : op.title.trim(),
-        importance: MEMORY_IMPORTANCES.includes(op.importance) ? op.importance : 'medium',
-        confidence: 0.9,
-        source_refs: [{
-          session_id: session.id,
-          seq_start: Number.isFinite(Number(op.seq_start)) ? Number(op.seq_start) : fromSeq,
-          seq_end: Number.isFinite(Number(op.seq_end)) ? Number(op.seq_end) : actualCutSeq,
-        }],
-      }, { automated: true, rebuildViews: false })
-      loopActions.push({ action: 'opened', id: created.record.id, title: created.record.title })
+    if (!route || !llm) {
+      return {
+        consolidated: chunksProcessed > 0,
+        cutSeq: lastCutSeq,
+        createdEpisodes: allCreatedEpisodes,
+        knowledgeActions: allKnowledgeActions,
+        loopActions: allLoopActions,
+        reason: 'no LLM route available for consolidation',
+      }
     }
-  }
 
-  await space.advanceConsolidationCursor(actualCutSeq, createdEpisodes.map(e => e.id))
-  space.logActivity(
-    'consolidate',
-    `Consolidated seq ${fromSeq}..${actualCutSeq}: ${createdEpisodes.length} episode(s), ${knowledgeActions.length} knowledge op(s), ${loopActions.length} loop op(s)`,
-    {
-      fromSeq,
-      cutSeq: actualCutSeq,
-      episodes: createdEpisodes.map(e => ({ id: e.id, title: e.title })),
-      knowledgeActions,
-      loopActions,
-    },
-  )
+    const openLoops = space.index.listMemories({ kinds: ['loop'], statuses: ['active'], limit: 20 })
+    const openLoopsText = openLoops.length > 0
+      ? openLoops.map(l => `- [${l.id}] ${l.title}: ${l.summary}`).join('\n')
+      : '(none)'
+
+    const forceThisChunk = forceCut || slice.truncated
+    const extractPrompt = [
+      `Character: ${space.config.name} (id=${space.characterId})`,
+      `Enabled categories: ${memCfg.categories.join(', ')}`,
+      `Slice seq bounds: from_seq=${cursorSeq}, max_candidate_seq=${chunkMaxSeq}, force_cut=${forceThisChunk}`,
+      `Currently open loops:\n${openLoopsText}`,
+      `Conversation slice:\n${slice.transcript}`,
+    ].join('\n\n')
+
+    const extractedRes = await callCognitiveJson(llm, {
+      route,
+      system: CONSOLIDATE_EXTRACT_SYSTEM,
+      user: extractPrompt,
+      maxTokens: 8192,
+      sessionId: session.id,
+      signal,
+    })
+    const extracted = extractedRes.data || {}
+    const proposedCut = Number(extracted.actual_cut_seq)
+    let actualCutSeq = forceThisChunk
+      ? chunkMaxSeq
+      : (Number.isFinite(proposedCut) && proposedCut >= cursorSeq && proposedCut <= chunkMaxSeq ? Math.trunc(proposedCut) : chunkMaxSeq)
+    const snapped = selectSafeCandidateCutSeq(session, 0, { forceUpToSeq: actualCutSeq, isBalancedBefore })
+    if (snapped !== null && snapped >= cursorSeq) actualCutSeq = snapped
+
+    const allowedKinds = new Set(memCfg.categories)
+    const rawEpisodes = Array.isArray(extracted.episodes) ? extracted.episodes : []
+    const rawKnowledge = (Array.isArray(extracted.knowledge_candidates) ? extracted.knowledge_candidates : [])
+      .filter(k => k && typeof k.title === 'string' && typeof k.body === 'string' && allowedKinds.has(k.kind) && MEMORY_KINDS.includes(k.kind))
+    const rawLoops = Array.isArray(extracted.loop_ops) && allowedKinds.has('loop') ? extracted.loop_ops : []
+
+    const knowledgeActions = await reconcileAndCommitKnowledge({
+      space,
+      llm,
+      route,
+      sessionId: session.id,
+      candidates: rawKnowledge,
+      defaultSeqRange: { seq_start: cursorSeq, seq_end: actualCutSeq },
+      signal,
+    })
+
+    const createdEpisodes = []
+    if (allowedKinds.has('episode')) {
+      for (const ep of rawEpisodes) {
+        if (!ep || typeof ep.title !== 'string' || !ep.title.trim()) continue
+        const id = generateMemoryId('episode')
+        const res = await space.upsertMemory({
+          id,
+          kind: 'episode',
+          title: ep.title.trim(),
+          summary: typeof ep.summary === 'string' ? ep.summary.trim() : undefined,
+          body: typeof ep.body === 'string' && ep.body.trim() ? ep.body.trim() : (ep.summary || ep.title),
+          importance: MEMORY_IMPORTANCES.includes(ep.importance) ? ep.importance : 'medium',
+          confidence: 0.9,
+          tags: Array.isArray(ep.tags) ? ep.tags : [],
+          entities: Array.isArray(ep.entities) ? ep.entities : [],
+          related_workers: Array.isArray(ep.related_workers) ? ep.related_workers : [],
+          source_refs: [{
+            session_id: session.id,
+            seq_start: Number.isFinite(Number(ep.seq_start)) ? Number(ep.seq_start) : cursorSeq,
+            seq_end: Number.isFinite(Number(ep.seq_end)) ? Number(ep.seq_end) : actualCutSeq,
+          }],
+        }, { automated: true, rebuildViews: false })
+        createdEpisodes.push({ id: res.record.id, title: res.record.title, summary: res.record.summary })
+      }
+    }
+
+    const loopActions = []
+    for (const op of rawLoops) {
+      if (!op || typeof op.action !== 'string') continue
+      if (op.action === 'close' && typeof op.existing_id === 'string' && op.existing_id.trim()) {
+        const closed = await space.forgetMemory(op.existing_id.trim(), op.body || 'resolved during conversation', { automated: true })
+        if (closed) loopActions.push({ action: 'closed', id: closed.record.id, title: closed.record.title })
+      } else if (op.action === 'open' && typeof op.title === 'string' && op.title.trim()) {
+        const created = await space.upsertMemory({
+          kind: 'loop',
+          title: op.title.trim(),
+          body: typeof op.body === 'string' ? op.body.trim() : op.title.trim(),
+          importance: MEMORY_IMPORTANCES.includes(op.importance) ? op.importance : 'medium',
+          confidence: 0.9,
+          source_refs: [{
+            session_id: session.id,
+            seq_start: Number.isFinite(Number(op.seq_start)) ? Number(op.seq_start) : cursorSeq,
+            seq_end: Number.isFinite(Number(op.seq_end)) ? Number(op.seq_end) : actualCutSeq,
+          }],
+        }, { automated: true, rebuildViews: false })
+        loopActions.push({ action: 'opened', id: created.record.id, title: created.record.title })
+      }
+    }
+
+    await space.advanceConsolidationCursor(actualCutSeq, createdEpisodes.map(e => e.id))
+    space.logActivity(
+      'consolidate',
+      `Consolidated seq ${cursorSeq}..${actualCutSeq}: ${createdEpisodes.length} episode(s), ${knowledgeActions.length} knowledge op(s), ${loopActions.length} loop op(s)`,
+      {
+        fromSeq: cursorSeq,
+        cutSeq: actualCutSeq,
+        episodes: createdEpisodes.map(e => ({ id: e.id, title: e.title })),
+        knowledgeActions,
+        loopActions,
+      },
+    )
+
+    allCreatedEpisodes.push(...createdEpisodes)
+    allKnowledgeActions.push(...knowledgeActions)
+    allLoopActions.push(...loopActions)
+    lastCutSeq = actualCutSeq
+    chunksProcessed += 1
+
+    if (!slice.truncated || actualCutSeq >= targetEndSeq) break
+    cursorSeq = actualCutSeq + 1
+  }
 
   return {
-    consolidated: true,
-    cutSeq: actualCutSeq,
-    createdEpisodes,
-    knowledgeActions,
-    loopActions,
+    consolidated: chunksProcessed > 0,
+    cutSeq: lastCutSeq,
+    createdEpisodes: allCreatedEpisodes,
+    knowledgeActions: allKnowledgeActions,
+    loopActions: allLoopActions,
+    chunksProcessed,
   }
 }
 
@@ -497,7 +605,7 @@ async function reconcileAndCommitKnowledge({ space, llm, route, sessionId, candi
         route,
         system: RECONCILE_SYSTEM,
         user: `Existing active memories:\n${existingText}\n\nNew candidates:\n${candText}`,
-        maxTokens: 3072,
+        maxTokens: 4096,
         sessionId,
         signal,
       })
@@ -629,7 +737,7 @@ export async function consolidateWorkerSettlement(params) {
         `CWD: ${workerRec?.cwd || '(default)'}`,
         `Worker final report:\n${outputText.slice(0, 6000)}`,
       ].join('\n\n'),
-      maxTokens: 2048,
+      maxTokens: 4096,
       sessionId: parentAgent?.session?.id,
       signal,
     })

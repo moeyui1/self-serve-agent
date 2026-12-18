@@ -5,8 +5,10 @@
  * (`compaction/start` -> `compaction/summary` -> `user/message replace` -> `compaction/end`),
  * model-switch checks, tool-result pruning, overflow recovery, and `/compact` integration,
  * while overriding `summarize()` to:
- *   1. First consolidate the selected history span into the Character's Markdown+SQLite memory;
- *   2. Emit a crisp, zero-drift "Archived Memory Pointer" checkpoint instead of lossy snowballing prose.
+ *   1. Accurately compute chronological log seq bounds even on non-monotonic surfaces
+ *      (after prior compaction replacements inserted high-seq checkpoints at index 1);
+ *   2. Consolidate the shadowed span into the Character's Markdown+SQLite memory in bounded chunks;
+ *   3. Emit a crisp, zero-drift "Archived Memory Pointer" checkpoint instead of lossy snowballing prose.
  */
 
 import { importDshPackage } from '../dsh-runtime.js'
@@ -15,6 +17,54 @@ import { resolveCognitiveRoute } from './llm-json.js'
 
 const { toolPairingBalancedBefore } = await importDshPackage('@deepseek-ai/dsh-compaction')
 const { BasicCompactionEngine } = await importDshPackage('@deepseek-ai/dsh-compaction-basic')
+
+/**
+ * Resolve the true chronological `[minSeq, maxSeq]` span of non-checkpoint surface nodes
+ * covered by the compaction input. Handles non-monotonic `session.surface.nodes` produced
+ * by earlier compaction replacements (where node 1 has a higher seq than nodes 2..N).
+ *
+ * @param {any} session
+ * @param {{ messages: readonly any[] }} input
+ * @returns {{ startSeq: number, endSeq: number, hasNonCheckpointNodes: boolean }}
+ */
+export function resolveChronologicalSpan(session, input) {
+  const nodes = session?.surface?.nodes || []
+  if (nodes.length === 0) {
+    const tail = Math.max(0, Number(session?.seq ?? 1) - 1)
+    return { startSeq: 0, endSeq: tail, hasNonCheckpointNodes: false }
+  }
+  const firstEv = session.eventAt(nodes[0])
+  const firstIdx = firstEv?.type === 'system/message' ? 1 : 0
+  const hasLeadingSystem = firstIdx === 1 && input?.messages?.[0]?.role === 'system'
+  const spanLen = Math.max(0, (input?.messages?.length ?? 0) - (hasLeadingSystem ? 1 : 0))
+  const selectedNodes = spanLen > 0
+    ? nodes.slice(firstIdx, Math.min(nodes.length, firstIdx + spanLen))
+    : nodes.slice(firstIdx)
+
+  const realSeqs = []
+  for (const seq of selectedNodes) {
+    let ev
+    try { ev = session.eventAt(seq) } catch { continue }
+    if (!ev) continue
+    if (ev.type === 'system/message') continue
+    if (ev.type === 'user/message' && ev.data?.source?.kind === 'compact-checkpoint') continue
+    realSeqs.push(Number(seq))
+  }
+
+  if (realSeqs.length > 0) {
+    return {
+      startSeq: Math.min(...realSeqs),
+      endSeq: Math.max(...realSeqs),
+      hasNonCheckpointNodes: true,
+    }
+  }
+  const numeric = selectedNodes.map(Number)
+  return {
+    startSeq: numeric.length > 0 ? Math.min(...numeric) : 0,
+    endSeq: numeric.length > 0 ? Math.max(...numeric) : 0,
+    hasNonCheckpointNodes: false,
+  }
+}
 
 export class SelfServeCompactionEngine extends BasicCompactionEngine {
   static inject = [
@@ -27,8 +77,6 @@ export class SelfServeCompactionEngine extends BasicCompactionEngine {
   ]
 
   constructor(ctx, config = {}) {
-    // Use softer default threshold (0.55) and 20% tail retention matching our design;
-    // per-character overrides still apply dynamically inside compactIfNeeded/summarize.
     super(ctx, {
       thresholdRatio: 0.55,
       retainRatio: 0.20,
@@ -53,42 +101,40 @@ export class SelfServeCompactionEngine extends BasicCompactionEngine {
       return super.summarize(input, agent, signal)
     }
 
-    // Determine exact seq bounds from the session's current surface nodes corresponding to input
-    const nodes = session.surface?.nodes || []
-    let startSeq = 0
-    let endSeq = Math.max(0, session.seq - 1)
-    if (nodes.length > 0) {
-      const firstEv = session.eventAt(nodes[0])
-      const firstIdx = firstEv?.type === 'system/message' ? 1 : 0
-      const spanLen = Math.max(0, input.messages.length - (firstIdx === 1 && input.messages[0]?.role === 'system' ? 1 : 0))
-      if (spanLen > 0 && firstIdx < nodes.length) {
-        startSeq = Number(nodes[firstIdx])
-        endSeq = Number(nodes[Math.min(nodes.length - 1, firstIdx + spanLen - 1)])
-      }
-    }
-
-    const route = resolveCognitiveRoute(space, agent)
+    const { startSeq, endSeq, hasNonCheckpointNodes } = resolveChronologicalSpan(session, input)
+    const route = resolveCognitiveRoute(space, agent, undefined, this.ctx)
     const provider = route?.provider || session.requestHeader()?.config?.provider || agent.options?.provider || 'self-serve'
     const model = route?.model || session.requestHeader()?.config?.model || agent.options?.model || 'memory-archive'
 
     // 1. Ensure the shadowed range is durably consolidated into Markdown+SQLite memory
     let consolidationResult = null
     const alreadyConsolidatedThrough = Number(space.state.last_consolidated_seq ?? -1)
-    if (endSeq > alreadyConsolidatedThrough) {
-      try {
-        consolidationResult = await consolidateSessionSlice({
-          space,
-          llm: this.ctx.llm,
-          agent,
-          fromSeq: Math.max(startSeq, alreadyConsolidatedThrough + 1),
-          toSeq: endSeq,
-          forceCut: true,
-          isBalancedBefore: toolPairingBalancedBefore,
-          signal,
-        })
-      } catch (err) {
-        this.ctx.logger?.warn?.(`[self-serve:${session.id}] consolidation during compaction failed, falling back to basic summarizer: ${err instanceof Error ? err.message : String(err)}`)
-        return super.summarize(input, agent, signal)
+    if (hasNonCheckpointNodes && endSeq > alreadyConsolidatedThrough) {
+      const fromSeq = Math.max(startSeq, alreadyConsolidatedThrough + 1)
+      if (fromSeq <= endSeq) {
+        try {
+          consolidationResult = await consolidateSessionSlice({
+            space,
+            llm: this.ctx.llm,
+            agent,
+            ctx: this.ctx,
+            fromSeq,
+            toSeq: endSeq,
+            forceCut: true,
+            maxChunks: 6,
+            isBalancedBefore: toolPairingBalancedBefore,
+            signal,
+          })
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          this.ctx.logger?.warn?.(`[self-serve:${session.id}] consolidation during compaction failed, falling back to basic summarizer: ${msg}`)
+          space.logActivity('error', `Compaction consolidation failed (seq ${fromSeq}..${endSeq}): ${msg.slice(0, 200)}`, {
+            stage: 'compaction-consolidate',
+            fromSeq,
+            endSeq,
+          })
+          return super.summarize(input, agent, signal)
+        }
       }
     }
 
