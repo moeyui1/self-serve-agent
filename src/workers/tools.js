@@ -10,6 +10,7 @@
  */
 
 import { importDshPackage } from '../dsh-runtime.js'
+import { syncWorkersFromSubagentCatalog } from './sync.js'
 
 const { defineTool } = await importDshPackage('@deepseek-ai/dsh-tools')
 
@@ -77,6 +78,9 @@ export function createWorkerTools(ctx, registry) {
       if (!space.config.capabilities.workers.enabled) {
         throw new Error('Topic workers are disabled for this character (capabilities.workers.enabled = false).')
       }
+
+      // Self-heal registry against DSH subagent catalog before checking for an existing worker
+      await syncWorkersFromSubagentCatalog(ctx, space, agent.id, exec.signal)
 
       // Build optional upfront memory context snippet
       const memoryBrief = buildMemoryBrief(space, args.context_memory_ids)
@@ -200,6 +204,7 @@ export function createWorkerTools(ctx, registry) {
       const agent = exec?.agent
       if (!agent) throw new Error('worker_list requires an active agent.')
       const space = registry.getOrCreate(agent.id)
+      await syncWorkersFromSubagentCatalog(ctx, space, agent.id, exec.signal)
       const workers = space.index.listWorkers(args.status || 'all')
       return { character_id: space.characterId, workers }
     },

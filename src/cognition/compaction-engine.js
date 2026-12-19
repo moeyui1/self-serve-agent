@@ -1,22 +1,36 @@
 /**
  * SelfServeCompactionEngine:
  * Subclasses `@deepseek-ai/dsh-compaction-basic`'s `BasicCompactionEngine` so
- * we inherit 100% of DSH's battle-tested lock-bracket transaction protocol
- * (`compaction/start` -> `compaction/summary` -> `user/message replace` -> `compaction/end`),
- * model-switch checks, tool-result pruning, overflow recovery, and `/compact` integration,
- * while overriding `summarize()` to:
- *   1. Accurately compute chronological log seq bounds even on non-monotonic surfaces
- *      (after prior compaction replacements inserted high-seq checkpoints at index 1);
- *   2. Consolidate the shadowed span into the Character's Markdown+SQLite memory in bounded chunks;
- *   3. Emit a crisp, zero-drift "Archived Memory Pointer" checkpoint instead of lossy snowballing prose.
+ * we inherit DSH's lock-bracket transaction protocol, model-switch checks,
+ * tool-result pruning, and context-overflow recovery, while customizing:
+ *   1. Per-character `softThresholdRatio`, `retainRatio`, and `hotTailTurns`
+ *      read live from each character's `character.yaml`.
+ *   2. Hot-tail protection during BOTH automatic pressure compaction and manual
+ *      `/memory consolidate` / `/compact` idle compaction (preserving recent
+ *      human turns verbatim instead of folding the active conversation away).
+ *   3. Accurate chronological log seq bounds on non-monotonic `surface.nodes`
+ *      after prior compaction replacements.
+ *   4. Consolidation into Markdown + SQLite before folding into a compact
+ *      "Archived Conversation Pointer" checkpoint.
  */
 
+import { randomUUID } from 'node:crypto'
 import { importDshPackage } from '../dsh-runtime.js'
 import { consolidateSessionSlice } from './consolidator.js'
 import { resolveCognitiveRoute } from './llm-json.js'
 
-const { toolPairingBalancedBefore } = await importDshPackage('@deepseek-ai/dsh-compaction')
+const {
+  CompactionId,
+  ManualCompactionError,
+  compactCheckpointSource,
+  toolPairingBalancedBefore,
+  toolPairingBalancedAfter,
+} = await importDshPackage('@deepseek-ai/dsh-compaction')
 const { BasicCompactionEngine } = await importDshPackage('@deepseek-ai/dsh-compaction-basic')
+const { createUserMessage } = await importDshPackage('@deepseek-ai/dsh-llm')
+
+const CHECKPOINT_PREAMBLE =
+  'This is an automatically generated archive pointer condensing an earlier span of the conversation that has already been persisted into long-term memory. Treat it as established background and continue seamlessly from the messages that follow.'
 
 /**
  * Resolve the true chronological `[minSeq, maxSeq]` span of non-checkpoint surface nodes
@@ -66,6 +80,87 @@ export function resolveChronologicalSpan(session, input) {
   }
 }
 
+/**
+ * Select an inclusive surface range `[start, end]` starting at the first non-system node
+ * that preserves BOTH `retainTokens` AND at least `hotTailTurns` recent human turns verbatim,
+ * aligned to balanced tool-call/result boundaries.
+ *
+ * @param {any} session
+ * @param {{ nodes: readonly { seq: any, tokens: number, heuristicTokens: number }[] }} measurement
+ * @param {{ retainTokens?: number, hotTailTurns?: number, manual?: boolean, isBalancedBefore?: (s: any, seq: any) => boolean }} opts
+ * @returns {{ start: any, end: any, startIdx: number, endIdx: number, shadowedSeqs: any[] } | null}
+ */
+export function selectHotTailProtectedSurfaceRange(session, measurement, opts = {}) {
+  const surfaceNodes = session?.surface?.nodes
+  const pricedNodes = measurement?.nodes
+  if (!Array.isArray(surfaceNodes) || !Array.isArray(pricedNodes) || surfaceNodes.length === 0) return null
+  if (surfaceNodes.length !== pricedNodes.length) return null
+
+  const checkBalancedBefore = opts.isBalancedBefore || toolPairingBalancedBefore
+  let firstIdx = 0
+  try {
+    if (session.eventAt(surfaceNodes[0])?.type === 'system/message') firstIdx = 1
+  } catch { /* ignore */ }
+  if (firstIdx >= surfaceNodes.length) return null
+
+  // 1. Token-budget retention boundary
+  const retainTokens = Math.max(0, Number(opts.retainTokens) || 0)
+  let tokenKeepFromIdx = surfaceNodes.length
+  if (retainTokens > 0) {
+    let acc = 0
+    for (let i = pricedNodes.length - 1; i >= firstIdx; i -= 1) {
+      acc += Number(pricedNodes[i]?.tokens || 0)
+      tokenKeepFromIdx = i
+      if (acc >= retainTokens) break
+    }
+  }
+
+  // 2. Human-turn hot-tail retention boundary
+  const configuredHotTail = Math.max(0, Math.trunc(Number(opts.hotTailTurns) || 0))
+  const humanTurnIndices = []
+  for (let i = firstIdx; i < surfaceNodes.length; i += 1) {
+    let ev
+    try { ev = session.eventAt(surfaceNodes[i]) } catch { continue }
+    if (ev?.type === 'user/message' && ev.data?.source?.kind === 'user') {
+      humanTurnIndices.push(i)
+    }
+  }
+
+  let effectiveHotTail = configuredHotTail
+  if (opts.manual && configuredHotTail > 0 && humanTurnIndices.length > 0 && humanTurnIndices.length <= configuredHotTail) {
+    // Manual `/memory consolidate` on a shorter session still protects at least the latest turn
+    // (or up to N-2 turns) so explicit user requests make progress without wiping the active turn.
+    effectiveHotTail = humanTurnIndices.length >= 3 ? Math.max(1, humanTurnIndices.length - 2) : 0
+  }
+
+  let turnKeepFromIdx = surfaceNodes.length
+  if (effectiveHotTail > 0) {
+    if (humanTurnIndices.length <= effectiveHotTail) return null
+    turnKeepFromIdx = humanTurnIndices[humanTurnIndices.length - effectiveHotTail]
+  }
+
+  // Keep the MORE protective (earlier) boundary of token-budget and hot-tail turns
+  let keepFromIdx = Math.min(tokenKeepFromIdx, turnKeepFromIdx)
+  if (keepFromIdx <= firstIdx) return null
+
+  while (keepFromIdx > firstIdx) {
+    let ok = true
+    try { ok = checkBalancedBefore(session, surfaceNodes[keepFromIdx]) } catch { ok = true }
+    if (ok) break
+    keepFromIdx -= 1
+  }
+  if (keepFromIdx <= firstIdx) return null
+
+  const endIdx = keepFromIdx - 1
+  return {
+    start: surfaceNodes[firstIdx],
+    end: surfaceNodes[endIdx],
+    startIdx: firstIdx,
+    endIdx,
+    shadowedSeqs: surfaceNodes.slice(firstIdx, endIdx + 1),
+  }
+}
+
 export class SelfServeCompactionEngine extends BasicCompactionEngine {
   static inject = [
     ...new Set([
@@ -82,6 +177,221 @@ export class SelfServeCompactionEngine extends BasicCompactionEngine {
       retainRatio: 0.20,
       ...config,
     })
+  }
+
+  /**
+   * Honor each character's own `softThresholdRatio`, `retainRatio`, and `hotTailTurns`
+   * from `character.yaml` during automatic step-pressure compaction.
+   * Context-overflow recovery delegates directly to `super.compactIfNeeded`.
+   */
+  async compactIfNeeded(agent, trigger, signal) {
+    if (trigger !== 'pressure') {
+      return super.compactIfNeeded(agent, trigger, signal)
+    }
+    const selfServe = this.ctx.get('selfServe')
+    const session = agent?.session
+    if (!selfServe || !session) {
+      return super.compactIfNeeded(agent, trigger, signal)
+    }
+    const space = selfServe.registry.getOrCreate(session.id)
+    space.reloadConfigIfChanged()
+    const memCfg = space.config.memory
+    if (!memCfg.enabled || !memCfg.consolidation.enabled) {
+      return super.compactIfNeeded(agent, trigger, signal)
+    }
+
+    const header = session.requestHeader?.()
+    const target = header?.config
+    if (!target?.provider || !target?.model) return null
+
+    let info
+    try {
+      info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
+    } catch {
+      return super.compactIfNeeded(agent, trigger, signal)
+    }
+    const contextWindow = info?.context?.contextWindow
+    if (!contextWindow || contextWindow <= 0) {
+      return super.compactIfNeeded(agent, trigger, signal)
+    }
+
+    const reservedOut = header.config.maxTokens ?? info.defaultMaxTokens ?? 0
+    const headroom = this.config?.headroomTokens ?? 65536
+    const softRatio = memCfg.consolidation.softThresholdRatio
+    const retainRatio = memCfg.consolidation.retainRatio
+    const hotTailTurns = memCfg.consolidation.hotTailTurns
+
+    const thresholdTokens = Math.max(
+      1024,
+      Math.floor(Math.min(contextWindow * softRatio, Math.max(contextWindow * 0.5, contextWindow - reservedOut - headroom))),
+    )
+    const retainTokens = Math.max(0, Math.floor(Math.max(0, contextWindow - reservedOut) * retainRatio))
+
+    const meter = this.ctx.tokenMeter
+    let measurement = meter.measure(session, header)
+    if (measurement.totalTokens < thresholdTokens) return null
+
+    // Model-free pruning pass first
+    const prune = this.ctx.get('toolResultPruner')
+    if (prune !== undefined) {
+      prune.pruneSession(session)
+      measurement = meter.measure(session, header)
+    }
+    if (measurement.totalTokens < thresholdTokens) return null
+
+    // Select range respecting BOTH character's retainTokens AND hotTailTurns
+    let range = selectHotTailProtectedSurfaceRange(session, measurement, {
+      retainTokens,
+      hotTailTurns,
+      manual: false,
+    })
+    // If hotTailTurns prevented freeing space above soft threshold, fall back to token-only retention
+    if (range === null) {
+      range = selectHotTailProtectedSurfaceRange(session, measurement, {
+        retainTokens,
+        hotTailTurns: 0,
+        manual: false,
+      })
+    }
+    if (range === null) return null
+
+    return this.compactRegion(range.start, range.end, agent, signal)
+  }
+
+  /**
+   * Idle-session manual/background compaction that protects the character's recent
+   * `hotTailTurns` verbatim while durably committing DSH's standalone compaction bracket.
+   */
+  compactNow(agent, signal, sourceCommandId) {
+    signal?.throwIfAborted()
+    const selfServe = this.ctx.get('selfServe')
+    const session = agent?.session
+    if (!selfServe || !session) {
+      return super.compactNow(agent, signal, sourceCommandId)
+    }
+    const space = selfServe.registry.getOrCreate(session.id)
+    space.reloadConfigIfChanged()
+    if (!space.config.memory.enabled || space.config.memory.consolidation.hotTailTurns <= 0) {
+      return super.compactNow(agent, signal, sourceCommandId)
+    }
+
+    const hotTailTurns = space.config.memory.consolidation.hotTailTurns
+    try {
+      return agent.runMaintenance(async (agentSignal) => {
+        const opSignal = signal ? AbortSignal.any([agentSignal, signal]) : agentSignal
+        try {
+          opSignal.throwIfAborted()
+          const meter = this.ctx.tokenMeter
+          const measurement = meter.measure(session)
+          const selection = selectHotTailProtectedSurfaceRange(session, measurement, {
+            retainTokens: 0,
+            hotTailTurns,
+            manual: true,
+          })
+          if (selection === null) return null
+
+          // Verify balanced end boundary
+          if (!toolPairingBalancedBefore(session, selection.start) || !toolPairingBalancedAfter(session, selection.end)) {
+            return null
+          }
+
+          const selectedNodes = measurement.nodes.slice(selection.startIdx, selection.endIdx + 1)
+          const shadowedTokenCount = selectedNodes.reduce((sum, n) => sum + Number(n.heuristicTokens || 0), 0)
+          const shadowedRouteTokenCount = selectedNodes.reduce((sum, n) => sum + Number(n.tokens || 0), 0)
+          const input = buildReplayInput(session, selection.shadowedSeqs)
+
+          const compactionId = CompactionId(randomUUID())
+          const lifecycle = {
+            compactionId,
+            ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+            turn: null,
+          }
+          const startEvent = session.append('compaction/start', lifecycle)
+          let closed = false
+          try {
+            const summaryResult = await this.summarize(input, agent, opSignal)
+            opSignal.throwIfAborted()
+
+            const checkpointMessage = createUserMessage({
+              content: [
+                { type: 'text', text: `${CHECKPOINT_PREAMBLE}\n\n<compacted-summary>` },
+                ...summaryResult.summary,
+                { type: 'text', text: '</compacted-summary>' },
+              ],
+              source: compactCheckpointSource(compactionId, sourceCommandId),
+            })
+
+            const framedTokens = meter.estimateMessage(checkpointMessage)
+            if (framedTokens >= shadowedRouteTokenCount) {
+              throw new Error(`archive pointer is not smaller than shadowed span (${framedTokens} >= ${shadowedRouteTokenCount})`)
+            }
+
+            // Re-verify selected span remained stable during async consolidation
+            const liveNodes = session.surface.nodes
+            const curStartIdx = liveNodes.indexOf(selection.start)
+            const curEndIdx = liveNodes.indexOf(selection.end)
+            if (curStartIdx === -1 || curEndIdx === -1 || curEndIdx < curStartIdx
+              || (curEndIdx - curStartIdx + 1) !== selection.shadowedSeqs.length) {
+              throw new ManualCompactionError('changed', 'the compacted history changed during manual compaction')
+            }
+
+            const summaryEvent = session.append('compaction/summary', {
+              compactionId,
+              ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+              summary: summaryResult.summary,
+              shadowedRange: { start: selection.start, end: selection.end },
+              shadowedSeqs: [...selection.shadowedSeqs],
+              shadowedTokenCount,
+              provider: summaryResult.provider,
+              model: summaryResult.model,
+            })
+            session.append('user/message', checkpointMessage, {
+              surfaceOp: { op: 'replace', startSeq: selection.start, endSeq: selection.end },
+              sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...selection.shadowedSeqs],
+            })
+            const endEvent = session.append('compaction/end', lifecycle)
+            closed = true
+            await this.ctx.sessions.flush(session)
+
+            return {
+              compactionId,
+              ...(sourceCommandId === undefined ? {} : { sourceCommandId }),
+              startSeq: startEvent.seq,
+              summarySeq: summaryEvent.seq,
+              endSeq: endEvent.seq,
+              summary: summaryResult.summary,
+              shadowedRange: { start: selection.start, end: selection.end },
+              shadowedSeqs: [...selection.shadowedSeqs],
+              shadowedTokenCount,
+            }
+          } catch (err) {
+            if (!closed) {
+              try {
+                session.append('compaction/end', {
+                  ...lifecycle,
+                  error: err instanceof Error ? err.message : String(err),
+                })
+                await this.ctx.sessions.flush(session)
+              } catch { /* ignore close error */ }
+            }
+            if (err instanceof ManualCompactionError) throw err
+            throw new ManualCompactionError('summary', err instanceof Error ? err.message : String(err), { cause: err })
+          }
+        } catch (err) {
+          if (agentSignal.aborted && opSignal.reason === agentSignal.reason) {
+            throw new ManualCompactionError('cancelled', 'manual compaction was cancelled', { cause: err })
+          }
+          opSignal.throwIfAborted()
+          throw err
+        }
+      })
+    } catch (error) {
+      throw new ManualCompactionError(
+        'busy',
+        'manual compaction requires an idle agent with no waking queued work',
+        { cause: error },
+      )
+    }
   }
 
   /**
@@ -178,6 +488,19 @@ export class SelfServeCompactionEngine extends BasicCompactionEngine {
       provider,
       model,
     }
+  }
+}
+
+function buildReplayInput(session, shadowedSeqs) {
+  const header = session.requestHeader?.()
+  const head = session.surface.nodes[0] !== undefined ? session.eventAt(session.surface.nodes[0]) : undefined
+  const sysMsg = head?.type === 'system/message' ? session.deriveEventMessage(head) : null
+  const regionMessages = shadowedSeqs
+    .map(seq => session.deriveEventMessage(session.eventAt(seq)))
+    .filter(m => m !== null && m !== undefined)
+  return {
+    ...(header?.tools ? { tools: header.tools } : {}),
+    messages: sysMsg ? [sysMsg, ...regionMessages] : regionMessages,
   }
 }
 

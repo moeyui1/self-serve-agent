@@ -205,7 +205,7 @@ export class SqliteMemoryIndex {
       tokenizeForFts(`${record.summary}\n${record.body}`),
     )
 
-    // Populate graph edges
+    // Populate explicit graph edges
     const insertEdge = db.prepare(`
       INSERT OR REPLACE INTO memory_edges (src_id, dst_id, relation, weight)
       VALUES (?, ?, ?, ?)
@@ -219,12 +219,79 @@ export class SqliteMemoryIndex {
     for (const worker of record.related_workers) {
       insertEdge.run(record.id, `worker:${worker}`, 'handled_by_worker', 1.0)
     }
+
+    // Automatic entity & worker co-occurrence linking (bounded top-6 siblings for O(N) graph growth)
+    if (record.status === 'active') {
+      this._linkSharedEntitiesAndWorkers(db, record, insertEdge)
+    }
+  }
+
+  _linkSharedEntitiesAndWorkers(db, record, insertEdge) {
+    const myEntities = new Set(
+      (record.entities || []).map(e => String(e).toLowerCase().trim()).filter(e => e.length >= 2),
+    )
+    const myWorkers = new Set(
+      (record.related_workers || []).map(w => String(w).toLowerCase().trim()).filter(Boolean),
+    )
+    if (myEntities.size === 0 && myWorkers.size === 0) return
+
+    const siblings = db.prepare(`
+      SELECT id, entities_json, related_workers_json
+      FROM memories
+      WHERE status = 'active' AND id != ?
+      ORDER BY updated_at DESC
+      LIMIT 200
+    `).all(record.id)
+
+    const entityMatches = []
+    const workerMatches = []
+    for (const sib of siblings) {
+      if (myEntities.size > 0) {
+        const sibEnts = safeJsonParse(sib.entities_json, [])
+        let shared = 0
+        for (const e of sibEnts) {
+          if (myEntities.has(String(e).toLowerCase().trim())) shared += 1
+        }
+        if (shared > 0) entityMatches.push({ id: sib.id, shared })
+      }
+      if (myWorkers.size > 0) {
+        const sibWks = safeJsonParse(sib.related_workers_json, [])
+        let shared = 0
+        for (const w of sibWks) {
+          if (myWorkers.has(String(w).toLowerCase().trim())) shared += 1
+        }
+        if (shared > 0) workerMatches.push({ id: sib.id, shared })
+      }
+    }
+
+    entityMatches.sort((a, b) => b.shared - a.shared)
+    for (const m of entityMatches.slice(0, 6)) {
+      const weight = Math.min(1.0, Math.round((0.55 + 0.15 * m.shared) * 100) / 100)
+      insertEdge.run(record.id, m.id, 'shares_entity', weight)
+    }
+
+    workerMatches.sort((a, b) => b.shared - a.shared)
+    for (const m of workerMatches.slice(0, 6)) {
+      insertEdge.run(record.id, m.id, 'shares_worker', 0.8)
+    }
+  }
+
+  /** Inspect graph edges connected to one memory card id. */
+  getEdgesFor(id) {
+    const db = this.open()
+    return db.prepare(`
+      SELECT src_id, dst_id, relation, weight
+      FROM memory_edges
+      WHERE src_id = ? OR dst_id = ?
+      ORDER BY weight DESC
+    `).all(id, id)
   }
 
   deleteMemoryById(id) {
     const db = this.open()
     db.prepare('DELETE FROM memories_fts WHERE id = ?').run(id)
     db.prepare('DELETE FROM memory_edges WHERE src_id = ?').run(id)
+    db.prepare("DELETE FROM memory_edges WHERE dst_id = ? AND relation IN ('shares_entity', 'shares_worker')").run(id)
     db.prepare('DELETE FROM memories WHERE id = ?').run(id)
   }
 

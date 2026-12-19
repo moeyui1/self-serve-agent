@@ -18,12 +18,14 @@
 import { importDshPackage } from '../dsh-runtime.js'
 import { renderWorkingMemoryPromptContext } from '../memory/working-memory.js'
 import { computeMainDeniedTools } from '../character/defaults.js'
+import { reconcileSessionTitle } from '../character/title-sync.js'
 import { runAssociativeRecall } from '../cognition/recall.js'
 import { assessConsolidationNeed, consolidateSessionSlice, consolidateWorkerSettlement } from '../cognition/consolidator.js'
 import { extractPlainTextFromContent } from '../cognition/llm-json.js'
 import { createReadOnlyMemoryTools, createWriteMemoryTools } from '../tools/memory-tools.js'
 import { createCharacterConfigureTool } from '../tools/character-tools.js'
 import { createWorkerTools } from '../workers/tools.js'
+import { syncWorkersFromSubagentCatalog } from '../workers/sync.js'
 import { registerCharacterAndMemoryCommands } from '../commands/commands.js'
 
 const { createUserMessage } = await importDshPackage('@deepseek-ai/dsh-llm')
@@ -78,15 +80,16 @@ export function apply(ctx) {
       recentRecalls: [],
     }
 
-    // If the session already has a user-set title before first attachment, mirror it into character.yaml
+    // Reconcile any existing DSH session title (user rename always wins; provider title adopted only if still default/auto)
     try {
       const titleSnap = ctx.get('sessionTitle')?.get?.(agent.session)
-      if (titleSnap?.source?.kind === 'user' && titleSnap.title && titleSnap.title !== space.config.name) {
-        void space.updateCharacter({ patch: { name: titleSnap.title } })
-          .then(() => registry.refreshCatalogEntry(space))
-          .catch(() => {})
+      if (titleSnap) {
+        void reconcileSessionTitle(space, titleSnap, registry).catch(() => {})
       }
     } catch { /* ignore */ }
+
+    // Non-blocking worker catalog self-healing sync on resume/attach
+    void syncWorkersFromSubagentCatalog(ctx, space, agent.id).catch(() => {})
 
     const clearIdleTimer = () => {
       if (state.idleTimer !== undefined) {
@@ -300,14 +303,9 @@ export function apply(ctx) {
     if (event.type !== 'session/title') return
     const agent = ctx.agents.get(session.id)
     if (!agent) return
-    const entry = liveAgents.get(agent)
+    const entry = ensureAttached(agent)
     if (!entry) return
-    const title = event.data?.title
-    if (event.data?.source?.kind === 'user' && typeof title === 'string' && title.trim() && title.trim() !== entry.space.config.name) {
-      void entry.space.updateCharacter({ patch: { name: title.trim() } })
-        .then(() => registry.refreshCatalogEntry(entry.space))
-        .catch(() => {})
-    }
+    void reconcileSessionTitle(entry.space, event.data, registry).catch(() => {})
   })
 
   // Also observe `subagent/end` so resumed/cold-woken workers still distill takeaways upon settlement!

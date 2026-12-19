@@ -610,13 +610,15 @@ self-serve-agent/
 - 实现 DSH Web/Desktop 右侧边栏「角色大脑（Character Brain）」可视化面板与 `/api/self-serve` 认证接口，支持实时查看工作记忆、检索/置顶/归档记忆、管理话题工位、切换快捷开关与手动触发维护；
 - 完成端到端全场景验收测试（真 DSH 运行时 E2E + 多角色隔离 + UX 审查）。
 
-### Milestone 5：长周期认知精修与离线自维护加固（计划中，目标 v0.3.0）
-- **热尾保护与按角色参数贯通压缩引擎**：`SelfServeCompactionEngine` 动态读取每个角色 `character.yaml` 的 `softThresholdRatio`、`retainRatio` 与 `hotTailTurns`，无论自动折叠还是手动巩固均严格保护最近热尾原样对话（仅硬溢出兜底时才全量压）；
-- **离线模型路由持久化与兜底**：每次对话在 `state.json` 持久化最近一次使用的模型路由 `last_model_route`，并接入 `ctx.agentDefaultModel.currentSelection()` 作为最终兜底，确保离线角色在后台定时深度睡眠时也能完整执行 LLM 跨情景反思升华；
-- **错时补跑深度睡眠**：深度睡眠调度器由严格整点匹配升级为 `currentHour >= hourLocal` 且当日未跑则自动补跑，兼容非 24 小时开机的桌面设备；
-- **联想召回防重复（Recall Deduplication）**：自动跳过已在 L1 `working-memory.md` 全文呈现或最近若干轮内已注入过的记忆卡片，避免连续多轮重复注入噪声；
-- **知识图谱自动生长（Entity Auto-Linking）**：基于共享 `entities` 与关联工位自动维护加权共现边，强化 1-hop / 2-hop 联想召回；
-- **工位台账自愈同步**：角色恢复时自动与 DSH 原生 `subagentCatalog` 对齐已有子会话，避免重名冲突或台账脱节。
+### Milestone 5：长周期认知精修与离线自维护加固（已完成，v0.3.0 – v0.4.0）
+- **生产级稳定性修复（v0.3.0）**：修复 `assistant/message` 内容读取（`data.message.content`）、二次压缩非单调 `surface.nodes` 反转、`undefined-` 文件名生成与历史迁移、认知 LLM 自动最低推理档位与分批巩固、`activity.jsonl` 错误告警；
+- **热尾保护与按角色参数贯通压缩引擎（v0.4.0）**：`SelfServeCompactionEngine` 动态读取每个角色 `character.yaml` 的 `softThresholdRatio`、`retainRatio` 与 `hotTailTurns`，无论自动压力折叠还是手动 `/memory consolidate` 均严格保护最近热尾原样对话（仅硬溢出兜底时才全量压）；
+- **离线模型路由持久化与兜底（v0.3.0）**：每次对话在 `state.json` 持久化最近一次使用的模型路由 `last_model_route`，并接入 `ctx.agentDefaultModel.currentSelection()` 作为最终兜底，确保离线角色在后台定时深度睡眠时也能完整执行 LLM 跨情景反思升华；
+- **错时补跑深度睡眠（v0.3.0）**：深度睡眠调度器由严格整点匹配升级为 `currentHour >= hourLocal` 且当日未跑则自动补跑，兼容非 24 小时开机的桌面设备；
+- **联想召回防重复（v0.3.0）**：拦截短寒暄、自动跳过已在 L1 `working-memory.md` 常驻的规则/画像/待办条目与 3 轮冷却窗口内已注入卡片，降级模式禁用跨角色噪声；
+- **知识图谱自动生长（v0.4.0）**：基于共享 `entities` 与关联工位自动维护有界加权共现边（`shares_entity` / `shares_worker`），强化 1-hop 联想召回；
+- **工位台账自愈同步（v0.4.0）**：角色挂载与调工具时自动与 DSH 原生 `subagentCatalog` 对齐已有子会话，修复漂移 ID 并降级僵尸 `active` 状态；
+- **角色名 ↔ 会话标题智能双向同步（v0.4.0）**：默认名状态下自动采纳 DSH 生成的 `provider` 标题；用户任意次手动修改会话标题均立即同步并锁定为 `user` 命名，永不被自动标题覆写。
 
 ### Milestone 6：进阶自主能力与长周期评估（远期规划）
 - 50~100 轮跨天、跨多话题自动化压测与回忆准确率/上下文体积量化评估；

@@ -7,6 +7,8 @@
 
 import { localIsoNow } from '../memory/types.js'
 
+export const DEFAULT_CHARACTER_NAME = '全能助手'
+
 export const DEFAULT_MAIN_PERSONA = `# Character Persona
 
 You are a long-lived, self-maintaining personal assistant character living in a single continuous conversation with your user.
@@ -48,7 +50,8 @@ You are a persistent, continuable topic worker subsession acting as the hands of
 export function createDefaultCharacterConfig(characterId, overrides = {}) {
   const base = {
     id: characterId,
-    name: '全能助手',
+    name: DEFAULT_CHARACTER_NAME,
+    name_source: 'default',
     bio: '单会话自维护全能个人助手，拥有独立记忆库与命名话题工位。',
     created_at: localIsoNow(),
     persona: {
@@ -136,10 +139,18 @@ export function createDefaultCharacterConfig(characterId, overrides = {}) {
  */
 export function deepMergeCharacterConfig(base, patch, forcedId) {
   const out = structuredClone(base)
+  const hadExplicitNamePatch = Boolean(patch && typeof patch === 'object' && typeof patch.name === 'string' && patch.name.trim())
+  const hadExplicitSourcePatch = Boolean(patch && typeof patch === 'object' && typeof patch.name_source === 'string')
   if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
     mergeInto(out, patch)
   }
   if (forcedId) out.id = forcedId
+  // Normalize name_source: preserve explicit user naming across legacy character.yaml files and manual edits
+  if (!['default', 'auto', 'user'].includes(out.name_source)) {
+    out.name_source = out.name && out.name !== DEFAULT_CHARACTER_NAME ? 'user' : 'default'
+  } else if (hadExplicitNamePatch && !hadExplicitSourcePatch) {
+    out.name_source = out.name !== DEFAULT_CHARACTER_NAME ? 'user' : 'default'
+  }
   // Sanity clamps
   const c = out.memory.consolidation
   c.idleDelayMs = clampInt(c.idleDelayMs, 5_000, 86_400_000, 180_000)
