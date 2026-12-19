@@ -14,6 +14,7 @@ import {
   extractPlainTextFromContent,
   resolveCognitiveRoute,
 } from './llm-json.js'
+import { formatTranscriptTimeGapMarker, parseEventTime } from './time-gap.js'
 import { estimateTokens } from '../memory/tokenizer.js'
 import { generateMemoryId, MEMORY_IMPORTANCES, MEMORY_KINDS } from '../memory/types.js'
 
@@ -80,6 +81,7 @@ Rules:
 - Set actual_cut_seq to the highest seq in the provided slice that belongs to a cleanly completed topic (must be <= max_candidate_seq; if force_cut=true, set actual_cut_seq = max_candidate_seq).
 - Give confidence=1.0 for explicit user statements/corrections, ~0.85-0.9 for verified facts/decisions, <=0.7 for inferences.
 - Preserve exact names, paths, versions, dates, numbers, and explicit user corrections verbatim.
+- Treat \`--- [TIME GAP: ...] ---\` markers as strong natural episode/session boundaries unless the resumed turn clearly continues a time-dependent follow-up from before the gap.
 - If the slice is pure trivial chatter with nothing worth storing, return empty arrays and still advance actual_cut_seq.`
 
 const RECONCILE_SYSTEM = `You are the Memory Conflict-Resolution Engine.
@@ -135,25 +137,32 @@ Output ONLY valid JSON:
   }
 }`
 
+const TRANSCRIPT_TIME_GAP_MIN_MS = 2 * 3_600_000
+
 /**
- * Render a range of session log events into a compact chronological transcript with `[seq=N]` anchors.
+ * Render a range of session log events into a compact chronological transcript with `[seq=N]` anchors
+ * and `--- [TIME GAP: ...] ---` markers whenever two adjacent messages are separated by >= 2 hours.
  * Stops cleanly at `maxTokens` (after including at least one event) so huge backlogs can be
  * processed in bounded chunks without ever overflowing the consolidator LLM call.
  *
  * @param {any} session
  * @param {number} fromSeqInclusive
  * @param {number} toSeqInclusive
- * @param {{ maxTokens?: number }} [opts]
+ * @param {{ maxTokens?: number, timeGapMarkerMs?: number }} [opts]
  * @returns {{ transcript: string, estimatedTokens: number, userTurnCount: number, seqs: number[], chunkEndSeq: number, truncated: boolean }}
  */
 export function buildSliceTranscript(session, fromSeqInclusive, toSeqInclusive, opts = {}) {
   const maxTokens = typeof opts.maxTokens === 'number' && opts.maxTokens > 0 ? opts.maxTokens : Infinity
+  const timeGapMarkerMs = typeof opts.timeGapMarkerMs === 'number' && opts.timeGapMarkerMs > 0
+    ? opts.timeGapMarkerMs
+    : TRANSCRIPT_TIME_GAP_MIN_MS
   const lines = []
   const seqs = []
   let userTurnCount = 0
   let runningTokens = 0
   let chunkEndSeq = fromSeqInclusive - 1
   let truncated = false
+  let prevEventTime = null
   const maxSeq = Math.min(toSeqInclusive, session.seq - 1)
 
   for (let s = Math.max(0, fromSeqInclusive); s <= maxSeq; s += 1) {
@@ -189,14 +198,22 @@ export function buildSliceTranscript(session, fromSeqInclusive, toSeqInclusive, 
       chunkEndSeq = s
       continue
     }
-    const lineTokens = estimateTokens(line)
+
+    const evTime = parseEventTime(ev.time)
+    const gapLine = (evTime !== null && prevEventTime !== null && (evTime - prevEventTime) >= timeGapMarkerMs)
+      ? formatTranscriptTimeGapMarker(evTime - prevEventTime, evTime)
+      : null
+    const combinedLine = gapLine ? `${gapLine}\n${line}` : line
+    const lineTokens = estimateTokens(combinedLine)
     if (lines.length > 0 && runningTokens + lineTokens > maxTokens) {
       truncated = true
       break
     }
+    if (gapLine) lines.push(gapLine)
     lines.push(line)
     seqs.push(s)
     if (isHumanUser) userTurnCount += 1
+    if (evTime !== null) prevEventTime = evTime
     runningTokens += lineTokens
     chunkEndSeq = s
   }
@@ -263,19 +280,34 @@ export function selectSafeCandidateCutSeq(session, hotTailTurns, opts = {}) {
     return null
   }
 
-  // Count backwards `hotTailTurns` human user messages
+  // Count backwards up to `hotTailTurns` recent human user messages that are still "hot"
+  // (within `hotTailMaxAgeMs` of `nowMs`). Older turns past `hotTailMaxAgeMs` are cooled
+  // and become eligible for consolidation immediately.
+  const maxAgeMs = typeof opts.hotTailMaxAgeMs === 'number' && opts.hotTailMaxAgeMs > 0
+    ? opts.hotTailMaxAgeMs
+    : Infinity
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now()
+  const cutoffTime = Number.isFinite(maxAgeMs) ? nowMs - maxAgeMs : -Infinity
+
   let humanTurnsSeen = 0
+  let cooledTurnsFound = false
   let keepFromIdx = nodes.length
   for (let i = nodes.length - 1; i >= firstIdx; i -= 1) {
     let ev
     try { ev = session.eventAt(nodes[i]) } catch { continue }
     if (ev?.type === 'user/message' && ev.data?.source?.kind === 'user') {
+      const evTime = parseEventTime(ev.time)
+      if (evTime !== null && evTime < cutoffTime) {
+        cooledTurnsFound = true
+        break
+      }
       humanTurnsSeen += 1
       keepFromIdx = i
       if (humanTurnsSeen >= hotTailTurns) break
     }
   }
-  if (humanTurnsSeen < hotTailTurns || keepFromIdx <= firstIdx) return null
+  if (!cooledTurnsFound && (humanTurnsSeen < hotTailTurns || keepFromIdx <= firstIdx)) return null
+  if (keepFromIdx <= firstIdx) return null
 
   // Snap backward to a balanced tool-pairing boundary
   while (keepFromIdx > firstIdx && !safeBalancedBefore(session, nodes[keepFromIdx], checkBalanced)) {
@@ -332,19 +364,33 @@ function defaultToolPairingBalancedBefore(session, targetSeq) {
  * @param {any} session
  * @returns {{ eligible: boolean, fromSeq: number, candidateCutSeq: number | null, turns: number, tokens: number }}
  */
-export function assessConsolidationNeed(space, session) {
+export function assessConsolidationNeed(space, session, nowMs = Date.now()) {
   const cfg = space.config.memory
   if (!cfg.enabled || !cfg.consolidation.enabled) {
     return { eligible: false, fromSeq: 0, candidateCutSeq: null, turns: 0, tokens: 0 }
   }
   const fromSeq = Math.max(0, Number(space.state.last_consolidated_seq ?? -1) + 1)
-  const candidateCutSeq = selectSafeCandidateCutSeq(session, cfg.consolidation.hotTailTurns)
+  const hotTailMaxAgeMs = (cfg.consolidation.topicBreakGapHours ?? 6) * 3_600_000
+  const candidateCutSeq = selectSafeCandidateCutSeq(session, cfg.consolidation.hotTailTurns, {
+    hotTailMaxAgeMs,
+    nowMs,
+  })
   if (candidateCutSeq === null || candidateCutSeq < fromSeq) {
     return { eligible: false, fromSeq, candidateCutSeq: null, turns: 0, tokens: 0 }
   }
   const slice = buildSliceTranscript(session, fromSeq, candidateCutSeq)
+  // If the candidate slice ended >= topicBreakGapHours ago, allow even a short 2-turn cooled thread to consolidate
+  let lastSliceTime = null
+  for (let i = slice.seqs.length - 1; i >= 0; i -= 1) {
+    try {
+      lastSliceTime = parseEventTime(session.eventAt(slice.seqs[i])?.time)
+      if (lastSliceTime !== null) break
+    } catch { /* ignore */ }
+  }
+  const isCooledSpan = lastSliceTime !== null && (nowMs - lastSliceTime) >= hotTailMaxAgeMs
+  const effectiveMinTurns = isCooledSpan ? Math.min(2, cfg.consolidation.minTurns) : cfg.consolidation.minTurns
   const eligible = slice.seqs.length > 0
-    && (slice.userTurnCount >= cfg.consolidation.minTurns || slice.estimatedTokens >= cfg.consolidation.minTokens)
+    && (slice.userTurnCount >= effectiveMinTurns || slice.estimatedTokens >= cfg.consolidation.minTokens)
   return {
     eligible,
     fromSeq,

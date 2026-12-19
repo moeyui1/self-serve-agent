@@ -18,6 +18,7 @@ import { randomUUID } from 'node:crypto'
 import { importDshPackage } from '../dsh-runtime.js'
 import { consolidateSessionSlice } from './consolidator.js'
 import { resolveCognitiveRoute } from './llm-json.js'
+import { parseEventTime } from './time-gap.js'
 
 const {
   CompactionId,
@@ -115,28 +116,44 @@ export function selectHotTailProtectedSurfaceRange(session, measurement, opts = 
     }
   }
 
-  // 2. Human-turn hot-tail retention boundary
+  // 2. Human-turn hot-tail retention boundary (respecting both turn count AND time decay)
   const configuredHotTail = Math.max(0, Math.trunc(Number(opts.hotTailTurns) || 0))
+  const maxAgeMs = typeof opts.hotTailMaxAgeMs === 'number' && opts.hotTailMaxAgeMs > 0
+    ? opts.hotTailMaxAgeMs
+    : Infinity
+  const nowMs = typeof opts.nowMs === 'number' ? opts.nowMs : Date.now()
+  const cutoffTime = Number.isFinite(maxAgeMs) ? nowMs - maxAgeMs : -Infinity
+
   const humanTurnIndices = []
+  const hotHumanTurnIndices = []
   for (let i = firstIdx; i < surfaceNodes.length; i += 1) {
     let ev
     try { ev = session.eventAt(surfaceNodes[i]) } catch { continue }
     if (ev?.type === 'user/message' && ev.data?.source?.kind === 'user') {
       humanTurnIndices.push(i)
+      const evTime = parseEventTime(ev.time)
+      if (evTime === null || evTime >= cutoffTime) {
+        hotHumanTurnIndices.push(i)
+      }
     }
   }
 
   let effectiveHotTail = configuredHotTail
-  if (opts.manual && configuredHotTail > 0 && humanTurnIndices.length > 0 && humanTurnIndices.length <= configuredHotTail) {
-    // Manual `/memory consolidate` on a shorter session still protects at least the latest turn
+  if (opts.manual && configuredHotTail > 0 && hotHumanTurnIndices.length > 0 && hotHumanTurnIndices.length <= configuredHotTail && humanTurnIndices.length === hotHumanTurnIndices.length) {
+    // Manual `/memory consolidate` on a shorter all-hot session still protects at least the latest turn
     // (or up to N-2 turns) so explicit user requests make progress without wiping the active turn.
-    effectiveHotTail = humanTurnIndices.length >= 3 ? Math.max(1, humanTurnIndices.length - 2) : 0
+    effectiveHotTail = hotHumanTurnIndices.length >= 3 ? Math.max(1, hotHumanTurnIndices.length - 2) : 0
   }
 
   let turnKeepFromIdx = surfaceNodes.length
   if (effectiveHotTail > 0) {
-    if (humanTurnIndices.length <= effectiveHotTail) return null
-    turnKeepFromIdx = humanTurnIndices[humanTurnIndices.length - effectiveHotTail]
+    if (hotHumanTurnIndices.length > effectiveHotTail) {
+      turnKeepFromIdx = hotHumanTurnIndices[hotHumanTurnIndices.length - effectiveHotTail]
+    } else if (hotHumanTurnIndices.length > 0) {
+      // Protect only the still-hot turns; any cooled turns BEFORE hotHumanTurnIndices[0] are compactable!
+      turnKeepFromIdx = hotHumanTurnIndices[0]
+    }
+    // If hotHumanTurnIndices.length === 0 (all turns are cooled past topicBreakGapHours), turnKeepFromIdx stays surfaceNodes.length
   }
 
   // Keep the MORE protective (earlier) boundary of token-budget and hot-tail turns
@@ -239,10 +256,12 @@ export class SelfServeCompactionEngine extends BasicCompactionEngine {
     }
     if (measurement.totalTokens < thresholdTokens) return null
 
-    // Select range respecting BOTH character's retainTokens AND hotTailTurns
+    // Select range respecting BOTH character's retainTokens AND hotTailTurns (with time decay)
+    const hotTailMaxAgeMs = (memCfg.consolidation.topicBreakGapHours ?? 6) * 3_600_000
     let range = selectHotTailProtectedSurfaceRange(session, measurement, {
       retainTokens,
       hotTailTurns,
+      hotTailMaxAgeMs,
       manual: false,
     })
     // If hotTailTurns prevented freeing space above soft threshold, fall back to token-only retention
@@ -286,6 +305,7 @@ export class SelfServeCompactionEngine extends BasicCompactionEngine {
           const selection = selectHotTailProtectedSurfaceRange(session, measurement, {
             retainTokens: 0,
             hotTailTurns,
+            hotTailMaxAgeMs: (space.config.memory.consolidation.topicBreakGapHours ?? 6) * 3_600_000,
             manual: true,
           })
           if (selection === null) return null

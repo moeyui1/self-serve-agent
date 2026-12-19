@@ -22,6 +22,7 @@ import { reconcileSessionTitle } from '../character/title-sync.js'
 import { runAssociativeRecall } from '../cognition/recall.js'
 import { assessConsolidationNeed, consolidateSessionSlice, consolidateWorkerSettlement } from '../cognition/consolidator.js'
 import { extractPlainTextFromContent } from '../cognition/llm-json.js'
+import { buildTimeGapNotice, computeElapsedSinceLastTurn, isLongTimeGap } from '../cognition/time-gap.js'
 import { createReadOnlyMemoryTools, createWriteMemoryTools } from '../tools/memory-tools.js'
 import { createCharacterConfigureTool } from '../tools/character-tools.js'
 import { createWorkerTools } from '../workers/tools.js'
@@ -257,6 +258,15 @@ export function apply(ctx) {
     if (!hasTriggerInput || signal?.aborted) return decision
 
     try {
+      const gapHours = entry.space.config.memory.consolidation?.topicBreakGapHours ?? 6
+      const gapInfo = computeElapsedSinceLastTurn(agent.session)
+      const afterLongGap = Boolean(gapInfo && isLongTimeGap(gapInfo.elapsedMs, gapHours))
+
+      // Reset rolling 3-turn cooldown after a long silence so relevant memories can surface freely again
+      if (afterLongGap) {
+        entry.state.recentRecalls = []
+      }
+
       const recentlyRecalledIds = new Set(entry.state.recentRecalls.flat())
       const recalled = await runAssociativeRecall({
         space: entry.space,
@@ -268,16 +278,20 @@ export function apply(ctx) {
         incomingMessages: messages,
         modelSelection,
         recentlyRecalledIds,
+        elapsedSinceLastTurnMs: gapInfo?.elapsedMs,
         signal,
       })
       // Advance 3-turn cooldown window on every human/trigger turn
       entry.state.recentRecalls.push(recalled.selectedIds || [])
       if (entry.state.recentRecalls.length > 3) entry.state.recentRecalls.shift()
 
-      if (recalled.blockText) {
+      const timeGapText = afterLongGap ? buildTimeGapNotice(gapInfo.elapsedMs) : null
+      const combinedText = [timeGapText, recalled.blockText].filter(Boolean).join('\n\n')
+
+      if (combinedText) {
         const recallMsg = createUserMessage({
-          content: [{ type: 'text', text: recalled.blockText }],
-          source: { kind: 'self-serve-recall', form: 'recall' },
+          content: [{ type: 'text', text: combinedText }],
+          source: { kind: 'self-serve-recall', form: recalled.blockText ? 'recall' : 'time-gap' },
         })
         return {
           ...decision,

@@ -10,6 +10,7 @@
  */
 
 import { callCognitiveJson, extractPlainTextFromContent, resolveCognitiveRoute } from './llm-json.js'
+import { formatDurationHuman, isLongTimeGap } from './time-gap.js'
 
 const QUERY_EXPANSION_SYSTEM = `You are the associative memory cue generator for a persistent personal assistant character.
 Given the user's latest message and recent context, decide whether retrieving long-term memory could help give a more personalized, accurate, or continuous response.
@@ -26,6 +27,7 @@ Output ONLY a valid JSON object with this exact shape:
 
 Guidelines:
 - Set need_recall=false for trivial acknowledgements ("ok", "thanks", "继续", "好", "要的", "明白") or purely self-contained messages with no topical reference to past memories.
+- If the previous conversation turn happened after a long time gap (e.g. >= 6 hours), judge from the user's new message: if it looks like a brand-new topic, ignore the stale previous turn completely; if it looks like a time-dependent follow-up ("how did it go?", "check results after waiting"), DO leverage the previous turn + elapsed time to form recall queries.
 - Provide 1-4 concise search queries (include both Chinese and English equivalents when applicable).
 - Leave kinds empty [] to search all categories unless the query clearly targets specific ones.
 - Set include_historical=true only if the user asks how something changed over time or what it used to be.
@@ -105,12 +107,16 @@ export async function runAssociativeRecall(params) {
     incomingMessages,
     modelSelection,
     recentlyRecalledIds,
+    elapsedSinceLastTurnMs,
     signal,
   } = params
   const memCfg = space.config.memory
   if (!memCfg.enabled || !memCfg.recall.enabled) {
     return { blockText: null, selectedIds: [], selectedWorkers: [] }
   }
+
+  const gapHours = memCfg.consolidation?.topicBreakGapHours ?? 6
+  const afterLongGap = isLongTimeGap(elapsedSinceLastTurnMs, gapHours)
 
   const incomingText = incomingMessages
     .map(m => extractPlainTextFromContent(m?.content))
@@ -132,6 +138,9 @@ export async function runAssociativeRecall(params) {
 
   const route = resolveCognitiveRoute(space, agent, modelSelection, ctx)
   const recentSnippet = extractRecentTurnContext(agent?.session, 2)
+  const recentLabel = afterLongGap
+    ? `Previous turn (${formatDurationHuman(elapsedSinceLastTurnMs)} ago — may be a finished unrelated topic OR a time-dependent follow-up; judge from the new message)`
+    : 'Recent conversation'
 
   // ---- Stage 1: Query expansion ----
   let expansionFailed = false
@@ -149,7 +158,7 @@ export async function runAssociativeRecall(params) {
       const userPrompt = [
         `Character: ${space.config.name}`,
         `Enabled memory categories: ${memCfg.categories.join(', ')}`,
-        recentSnippet ? `Recent conversation:\n${recentSnippet}` : '',
+        recentSnippet ? `${recentLabel}:\n${recentSnippet}` : '',
         `Latest incoming message:\n${incomingText.slice(0, 2000)}`,
       ].filter(Boolean).join('\n\n')
       const expanded = await callCognitiveJson(llm, {
@@ -188,7 +197,8 @@ export async function runAssociativeRecall(params) {
   // ---- Stage 2: Multi-path local SQLite retrieval with L1 + recent-turn deduplication ----
   const statuses = plan.include_historical ? ['active', 'superseded'] : ['active']
   const l1Ids = extractWorkingMemoryIds(space)
-  const cooldownIds = (!plan.include_historical && !plan.check_raw_session_logs && recentlyRecalledIds)
+  // After a long silence (>= topicBreakGapHours), reset cooldown so relevant older cards can surface freely again
+  const cooldownIds = (!afterLongGap && !plan.include_historical && !plan.check_raw_session_logs && recentlyRecalledIds)
     ? recentlyRecalledIds
     : new Set()
 
@@ -281,7 +291,7 @@ export async function runAssociativeRecall(params) {
 
       const rerankPrompt = [
         `Latest incoming message:\n${incomingText.slice(0, 1500)}`,
-        recentSnippet ? `Recent context:\n${recentSnippet}` : '',
+        recentSnippet ? `${recentLabel}:\n${recentSnippet}` : '',
         `Max memories to select: ${maxItems}`,
         candidateText ? `Candidate memories:\n${candidateText}` : 'Candidate memories: (none)',
         workerText ? `Candidate workers:\n${workerText}` : '',

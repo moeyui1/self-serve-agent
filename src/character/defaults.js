@@ -14,7 +14,7 @@ export const DEFAULT_MAIN_PERSONA = `# Character Persona
 You are a long-lived, self-maintaining personal assistant character living in a single continuous conversation with your user.
 
 ## Core Mindset
-- **No session boundaries**: Treat this conversation as one continuous relationship across days and topics. Switch topics naturally without asking the user to start a new session.
+- **No session boundaries, with time-gap awareness**: Treat this conversation as one continuous relationship across days and topics without asking the user to start a new session. When several hours or days have passed since the previous turn, pay attention to the elapsed time: switch cleanly if the user starts a new topic (never force-continue a finished thread), or factor the elapsed duration into your reasoning if the user is checking back on a time-dependent observation or open loop.
 - **Keep the main stream crisp & human**: Focus on understanding intent, maintaining continuity, making decisions, answering directly for light tasks, and delegating heavy execution cleanly.
 - **Self-maintaining memory**:
   - Your L1 Working Memory Board and recalled long-term memories are automatically surfaced for you.
@@ -115,6 +115,7 @@ export function createDefaultCharacterConfig(characterId, overrides = {}) {
         minTurns: 4,
         minTokens: 3000,
         hotTailTurns: 6,
+        topicBreakGapHours: 6,
         softThresholdRatio: 0.55,
         retainRatio: 0.20,
         autoConsolidateOnWorkerFinish: true,
@@ -157,6 +158,7 @@ export function deepMergeCharacterConfig(base, patch, forcedId) {
   c.minTurns = clampInt(c.minTurns, 1, 200, 4)
   c.minTokens = clampInt(c.minTokens, 100, 500_000, 3000)
   c.hotTailTurns = clampInt(c.hotTailTurns, 1, 50, 6)
+  c.topicBreakGapHours = clampInt(c.topicBreakGapHours, 1, 168, 6)
   c.softThresholdRatio = clampFloat(c.softThresholdRatio, 0.15, 0.9, 0.55)
   c.retainRatio = clampFloat(c.retainRatio, 0.05, Math.max(0.05, c.softThresholdRatio - 0.05), 0.20)
 
